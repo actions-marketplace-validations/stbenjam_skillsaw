@@ -6,13 +6,18 @@ from typing import List
 
 from skillsaw.context import RepositoryContext
 from skillsaw.diagnostics import safe_display
-from skillsaw.formats.antigravity import PLUGIN_MESSAGE_FIELDS, PLUGIN_NAME_RE
+from skillsaw.formats.antigravity import (
+    PLUGIN_MESSAGE_FIELDS,
+    PLUGIN_NAME_RE,
+    plugin_field_name,
+)
 from skillsaw.formats.antigravity_plugin import read_plugin_manifest
 from skillsaw.lint_target import AntigravityPluginConfigNode
 from skillsaw.paths import safe_exists, safe_is_file, safe_is_symlink
 from skillsaw.repository_types import RepositoryType
 from skillsaw.rule import Rule, RuleViolation, Severity
-from skillsaw.utils import has_utf8_bom
+
+_FIELD_TYPES = {field: (python_type, label) for field, python_type, label in PLUGIN_MESSAGE_FIELDS}
 
 
 class AntigravityPluginJsonValidRule(Rule):
@@ -24,8 +29,10 @@ class AntigravityPluginJsonValidRule(Rule):
     and the whole tree below it — skills, agents, hooks, MCP servers — goes
     unloaded. That is what puts the parse and type failures at ERROR.
 
-    The manifest is a protojson message with four fields. Every other key,
-    ``$schema`` and ``version`` and ``author`` included, is discarded as
+    Measured against ``agy`` 1.6.3, the manifest is parsed as JSONC (with
+    UTF-8 BOM stripping) into ``map[string]jsontext.Value`` with seven typed
+    fields (see ``PLUGIN_MESSAGE_FIELDS`` and ``PLUGIN_FIELD_ALIASES``).
+    Every other key, ``$schema`` and ``author`` included, is discarded as
     unknown and the plugin still loads, so none of them is reported.
 
     The vendor publishes a schema for it inline under "Full JSON Schema" at
@@ -89,13 +96,7 @@ class AntigravityPluginJsonValidRule(Rule):
                 )
             ]
 
-        # ProtoJSON rejects duplicate known root fields. Unknown metadata
-        # is discarded, but its strings must still be valid Unicode.
-        data, error = (
-            (None, "remove the UTF-8 BOM so Antigravity can parse the file")
-            if has_utf8_bom(manifest)
-            else read_plugin_manifest(manifest)
-        )
+        data, error = read_plugin_manifest(manifest)
         if error:
             return [
                 self.violation(
@@ -115,30 +116,34 @@ class AntigravityPluginJsonValidRule(Rule):
             ]
 
         violations: List[RuleViolation] = []
-        for field, python_type, label in PLUGIN_MESSAGE_FIELDS:
-            value = data.get(field)
-            # Measured: protojson takes ``null`` as the field's default, so
+        for key, value in data.items():
+            spec = _FIELD_TYPES.get(plugin_field_name(key))
+            # Measured: ``null`` decodes as the field's zero value, so
             # ``{"name": null}`` is "missing name" and ``{"disabled": null}``
             # validates clean. A null is the key's absence, never a type
             # error.
-            if value is None:
+            if spec is None or value is None:
                 continue
+            python_type, label = spec
             if python_type is bool:
                 well_typed = isinstance(value, bool)
             else:
                 well_typed = isinstance(value, python_type) and not isinstance(value, bool)
+            if isinstance(value, list) and well_typed:
+                # A null element loads; any other non-string fails the manifest.
+                well_typed = all(item is None or isinstance(item, str) for item in value)
             if not well_typed:
                 violations.append(
                     self.violation(
-                        f"'{field}' must be a {label}",
+                        f"'{safe_display(key)}' must be a {label}",
                         file_path=manifest,
-                        fingerprint_discriminator=f"field:{field}",
+                        fingerprint_discriminator=f"field:{key}",
                     )
                 )
 
         name = data.get("name")
         # ``null``, ``""`` and an absent key are one case: all three are
-        # protojson's default for a string field, all three report
+        # the zero value of a string field, all three report
         # ``missing name``, and all three fall back to the directory name
         # (measured). One finding, and never the charset one — an empty
         # name is not a name the author chose badly.

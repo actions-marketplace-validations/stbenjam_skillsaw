@@ -53,6 +53,8 @@ from .rule import (
 )
 from .context import RepositoryContext
 from .config import LinterConfig
+from .generated import generator_copy_paths
+from .mirror_copies import drop_mirror_duplicates
 from .suppression import build_suppression_map_for_file, SuppressionMap
 from .utils import mkdir_parents_anchored, rename_path_anchored, write_text_preserving
 
@@ -64,6 +66,26 @@ if TYPE_CHECKING:
 # Unknown and deprecated rules must stay advisory so old config entries
 # cannot break strict-mode CI when rules are retired or removed on upgrade.
 ADVISORY_RULE_IDS = frozenset({"deprecated-rule", "unknown-rule"})
+
+# Builtin rules deleted from skillsaw: id -> (version removed, replacement).
+# The one source for every surface that meets a stale ID — config entries,
+# --rule and --skip-rule — so each names the removal instead of calling a
+# once-valid ID a typo.
+REMOVED_RULES: Dict[str, Tuple[str, Optional[str]]] = {
+    "content-actionability-score": ("0.21.0", None),
+    "content-critical-position": ("0.21.0", None),
+    "skill-frontmatter": ("0.21.0", "agentskill-valid"),
+}
+
+
+def removed_rule_note(rule_id: str) -> str:
+    """``Rule '<id>' was removed in <version>``, naming any replacement."""
+    version, replacement = REMOVED_RULES[rule_id]
+    note = f"Rule '{rule_id}' was removed in {version}"
+    if replacement:
+        note += f" (use '{replacement}' instead)"
+    return note
+
 
 # Violations exempt from path-based suppression (global and per-rule
 # excludes). Config-validation warnings point at the config file itself;
@@ -101,12 +123,9 @@ _OPTION_TYPE_MAP: Dict[str, Any] = {
     "string": str,
 }
 
-# The security/supply-chain surface. Not a suppression gate — every one of
-# these fires on a compiled copy because none is a prose-duplicate rule (see
-# ``_is_prose_duplicate_rule``). Enumerated here so ``test_content_suppression``
-# can pin that the security surface stays disjoint from what suppression drops:
-# a security rule that ever started being suppressed on compiled copies is how
-# a hand-edited compiled file would hide a payload from the whole scan.
+# Security checks run on compiled copies and ignore suppression comments
+# in files served over MCP. test_content_suppression also checks that these
+# rules stay disjoint from the prose diagnostics dropped on compiled copies.
 SECURITY_RULE_IDS = frozenset(
     {
         "security-dynamic-context",
@@ -185,8 +204,14 @@ class CustomRuleWarning(UserWarning):
     """
 
     def __init__(self, path: Path):
+        # ``args`` holds only the path, as a string: pickling and pytest-xdist
+        # rebuild a warning as ``cls(*args)`` (xdist only when ``args``
+        # serializes), so a formatted message there would be formatted again.
         self.path = path
-        super().__init__(f"Loading custom rule file: {path} — use --no-custom-rules to skip")
+        super().__init__(str(path))
+
+    def __str__(self) -> str:
+        return f"Loading custom rule file: {self.path} — use --no-custom-rules to skip"
 
 
 class Linter:
@@ -219,6 +244,7 @@ class Linter:
         self._no_plugins = no_plugins
         self._plugin_load_violations: List[RuleViolation] = []
         self._vendor_managed_cache: Dict[Path, bool] = {}
+        self._generated_fix_paths: Set[Path] = set()
         self._external_source_path_cache: Dict[Path, bool] = {}
         self._stale_baseline_entries: List["BaselineEntry"] = []
         self._baseline_suppressed_count: int = 0
@@ -230,17 +256,33 @@ class Linter:
         # stale — but it
         # only narrows: it won't rediscover paths an earlier filter removed.
         if (
-            self.context.content_paths != self.config.content_paths
+            self.context.rulesync_generated != self.config.rulesync_generated
+            or self.context.content_paths != self.config.content_paths
             or self.context.exclude_patterns != self.config.exclude_patterns
+            or self.context.codex_instructions != self.config.codex_instructions
+            or self.context.lint_external_content != self.config.lint_external_content
         ):
+            self.context.rulesync_generated = self.config.rulesync_generated
             self.context.content_paths = self.config.content_paths
             self.context.exclude_patterns = self.config.exclude_patterns
-            self.context.apply_excludes()
-        if self.context.lint_external_content != self.config.lint_external_content:
+            self.context.codex_instructions = self.config.codex_instructions
             self.context.lint_external_content = self.config.lint_external_content
-            self.context.rebuild_lint_tree()
+            self.context.apply_excludes()
         self.rules: List[Rule] = []
         self._load_rules()
+        # Selection inputs are shared by the diagnostic and tree inspection.
+        # Prepare the tree before *any* content rule runs, so configured
+        # fallback instructions receive the same checks as AGENTS.md.
+        from .formats.codex_instructions import CodexInstructionOptions
+
+        codex_options = self.config.codex_instructions
+        if codex_options is None and any(
+            rule.rule_id == "codex-project-instructions" for rule in self.rules
+        ):
+            codex_options = CodexInstructionOptions()
+        if self.context.codex_instructions != codex_options:
+            self.context.codex_instructions = codex_options
+            self.context.rebuild_lint_tree()
         enabled_surfaces = self._enabled_builtin_surfaces()
         for rule in self.rules:
             rule._enabled_surface_rule_ids = enabled_surfaces
@@ -248,16 +290,25 @@ class Linter:
 
         if self._rule_ids:
             unknown = self._rule_ids - self._known_rule_ids
-            if unknown:
-                formatted = ", ".join(sorted(unknown))
-                raise ValueError(f"Unknown rule(s): {formatted}")
+            removed = sorted(unknown & REMOVED_RULES.keys())
+            typos = sorted(unknown - REMOVED_RULES.keys())
+            problems = [f"Unknown rule(s): {', '.join(typos)}"] if typos else []
+            problems.extend(removed_rule_note(r) for r in removed)
+            if problems:
+                raise ValueError("; ".join(problems))
 
         # A typo in --skip-rule must not silently leave the rule running.
+        # Skipping a removed rule is already satisfied; the CLI warns.
         if self._skip_rule_ids:
-            unknown = self._skip_rule_ids - self._known_rule_ids
+            unknown = self._skip_rule_ids - self._known_rule_ids - REMOVED_RULES.keys()
             if unknown:
                 formatted = ", ".join(sorted(unknown))
                 raise ValueError(f"Unknown rule(s) in --skip-rule: {formatted}")
+
+    @property
+    def removed_skip_rule_ids(self) -> Set[str]:
+        """Skipped retired IDs that no loaded builtin, plugin or custom rule owns."""
+        return (self._skip_rule_ids - self._known_rule_ids) & REMOVED_RULES.keys()
 
     def _enabled_builtin_surfaces(self) -> frozenset:
         """Builtin format surfaces available independently of CLI selection.
@@ -775,18 +826,27 @@ class Linter:
         warnings.extend(self._deprecation_violations())
         for rule_id in self.config.rules:
             if rule_id not in self._known_rule_ids:
-                if skip_unknown:
+                # Report known builtin removals even when other unknown IDs may
+                # belong to plugins disabled for this run.
+                if skip_unknown and rule_id not in REMOVED_RULES:
                     logger.info(
                         "Rule %-30s unknown in config; may be a custom rule "
                         "(skipped due to --no-custom-rules)",
                         rule_id,
                     )
                     continue
+                if rule_id in REMOVED_RULES:
+                    message = (
+                        f"{removed_rule_note(rule_id)} and will be ignored — "
+                        "delete this entry from the config"
+                    )
+                else:
+                    message = f"Unknown rule '{rule_id}' in config — rule does not exist and will be ignored"
                 warnings.append(
                     RuleViolation(
                         rule_id="unknown-rule",
                         severity=Severity.WARNING,
-                        message=f"Unknown rule '{rule_id}' in config — rule does not exist and will be ignored",
+                        message=message,
                         file_path=self.config.config_path,
                         line=self.config.config_rule_lines.get(rule_id),
                         fingerprint_discriminator=f"unknown-rule:{rule_id}",
@@ -1061,7 +1121,60 @@ class Linter:
             return False
         if violation.rule_id in _UNEXCLUDABLE_RULE_IDS:
             return smap.is_explicitly_suppressed(violation.rule_id, file_line)
-        return smap.is_suppressed(violation.rule_id, file_line)
+        if not smap.is_suppressed(violation.rule_id, file_line):
+            return False
+        # The server controls both SKILL.md and the resources bundled with it.
+        if violation.rule_id in SECURITY_RULE_IDS:
+            return not self.context.is_mcp_snapshot_file(violation.file_path)
+        return True
+
+    def _generator_copies(self):
+        return generator_copy_paths(self.context.lint_tree)
+
+    def _generator_copy(self, violation):
+        if violation.file_path is None:
+            return None
+        return self._generator_copies().get(
+            safe_resolve(violation.file_path) or violation.file_path
+        )
+
+    def _protected_generated_path(self, path):
+        return path is not None and (safe_resolve(path) or path) in self._generated_fix_paths
+
+    @staticmethod
+    def _dedupe_source_editorial(violations):
+        """Keep the source's copy of a finding a shared file reports twice.
+
+        A file that is both a generator source and a native file (such as
+        ``.ruler/AGENTS.md``) is linted through both views. Line findings match
+        their physical location; whole-file findings also require identical
+        prose views. A finding that differs in rule, message, severity or
+        fingerprint survives. This confers no generated ownership.
+        """
+        from .blocks import ContentBlock
+        from .blocks.gather import dedupe_editorial_views
+
+        def key(v):
+            if v.block is None:
+                return None
+            location = v.file_line
+            if location is None:
+                if not isinstance(v.block, ContentBlock):
+                    return None
+                body = v.block.read_body(strip_code_blocks=False)
+                if body is None:
+                    return None
+                location = (None, v.block.file_line(1), body)
+            return (
+                v.block.resolved_path,
+                location,
+                v.rule_id,
+                v.message,
+                v.severity,
+                v.fingerprint_discriminator,
+            )
+
+        return dedupe_editorial_views(violations, block_of=lambda v: v.block, key=key)
 
     def _compiled_copy_paths(self) -> Set[Path]:
         """Resolved paths of every content-suppressed (compiled-copy) file.
@@ -1180,6 +1293,8 @@ class Linter:
         accounting with only the last rule's view of the baseline.
         ``preserve_symlink_fixability`` is private to proposal generation;
         fix() masks that metadata before returning it to callers.
+        Findings a mirrored copy repeats are dropped before baseline
+        subtraction, so a baselined original also covers its copies.
         """
         kept: List[RuleViolation] = []
         symlink_status: Dict[Optional[Path], bool] = {}
@@ -1189,7 +1304,13 @@ class Linter:
                 symlink_status[file_path] = self._symlink_skip(file_path) is not None
             return symlink_status[file_path]
 
+        from .generated import EDITORIAL_COPY_RULES
+
         for v in violations:
+            generated = self._generator_copy(v)
+            if generated is not None:
+                v.generated_from = generated.sources
+                v.generator = generated.generator
             if self._is_excluded(v):
                 logger.info(
                     "Suppressed %-30s %s (global exclude)",
@@ -1215,6 +1336,8 @@ class Linter:
                     v.rule_id,
                     v.file_path or "(no file)",
                 )
+            elif generated is not None and v.rule_id in EDITORIAL_COPY_RULES:
+                logger.info("Suppressed %-30s %s (verified generator copy)", v.rule_id, v.file_path)
             elif _is_prose_duplicate_rule(v.rule_id) and self._is_on_compiled_copy(v):
                 # A compiled copy of a source read elsewhere: its prose-quality
                 # and budget findings would double the source's, so drop them.
@@ -1228,7 +1351,9 @@ class Linter:
                     v.file_path or "(no file)",
                 )
             elif (
-                self._is_on_external_source(v)
+                generated is not None
+                or self._protected_generated_path(v.file_path)
+                or self._is_on_external_source(v)
                 or self._is_vendor_managed(v.file_path)
                 or (v.block is not None and v.block.diagnostic_only)
                 or (not preserve_symlink_fixability and v.fixable and _is_symlink(v.file_path))
@@ -1252,6 +1377,8 @@ class Linter:
                 len(violations),
             )
 
+        kept = self._dedupe_source_editorial(kept)
+        kept = drop_mirror_duplicates(kept, self.context.root_path, self.context.resolve_path)
         if self._baseline is not None:
             from .baseline import filter_baselined_violations
 
@@ -1356,6 +1483,7 @@ class Linter:
             Tuple of (remaining violations, autofix results)
         """
         threshold = "info" if severity_threshold is None else severity_threshold
+        self._generated_fix_paths.update(self._generator_copies())
         allowed_severities = severities_at_or_above(threshold)
 
         # Config warnings go through the same filter pipeline run() uses
@@ -1397,7 +1525,9 @@ class Linter:
                 fixable_input = [
                     v
                     for v in visible
-                    if (v.block is None or not v.block.diagnostic_only)
+                    if self._generator_copy(v) is None
+                    and not self._protected_generated_path(v.file_path)
+                    and (v.block is None or not v.block.diagnostic_only)
                     and not self._is_on_external_source(v)
                     and v.severity in allowed_severities
                 ]
@@ -1407,6 +1537,8 @@ class Linter:
                             f
                             for f in rule.fix(self.context, fixable_input)
                             if not self._is_vendor_managed(f.file_path)
+                            and not self._protected_generated_path(f.file_path)
+                            and not self._protected_generated_path(f.rename_from)
                             and not self._is_external_source_path(f.file_path)
                             and (
                                 f.rename_from is None
@@ -1478,6 +1610,7 @@ class Linter:
         dry_run: bool = False,
         progress: Optional[Callable[[int, int, str], None]] = None,
         severity_threshold: Optional[str] = None,
+        protected_generated_paths: Optional[Set[Path]] = None,
     ) -> tuple[List[AutofixResult], List[AutofixResult]]:
         """Fixed-point iteration over autofix passes with snapshot isolation.
 
@@ -1498,6 +1631,8 @@ class Linter:
             confidence: Minimum confidence level to apply.
             max_passes: Safety cap on iterations.
             dry_run: Return the first independent set without writing it.
+            protected_generated_paths: Optional command-wide write-protection
+                set shared with follow-up linters after resource renames.
             progress: Optional callback passed to each rule check.
             severity_threshold: Generate fixes at this severity or above.
                 ``None`` preserves the historical library behavior of
@@ -1512,6 +1647,13 @@ class Linter:
         self.fix_failures: List[Tuple[AutofixResult, str]] = []
         #: Selected paths refused by policy, separate from failed writes.
         self.fix_skips: List[Tuple[Path, str]] = []
+        # Source edits make old outputs cease to be exact copies. They still
+        # must not become writable later in this same fix command. The CLI
+        # shares this set with its fresh linter after a skill rename.
+        self._generated_fix_paths = (
+            protected_generated_paths if protected_generated_paths is not None else set()
+        )
+        self._generated_fix_paths.update(self._generator_copies())
         from .rules.builtin.utils import invalidate_read_caches
 
         all_applied: List[AutofixResult] = []

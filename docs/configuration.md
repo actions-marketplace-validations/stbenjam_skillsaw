@@ -245,6 +245,11 @@ do not affect the grade or enter baselines. Remove obsolete entries or correct
 misspelled rule IDs to clear the warnings. Unknown options inside a known rule
 still produce `invalid-config` warnings and follow the configured failure threshold.
 
+On the command line, `--skip-rule` with a removed rule prints a warning and
+the run continues, since the rule no longer runs anyway. `--rule` with a
+removed rule exits 1 and names the release that removed it. Any other
+unknown ID passed to either flag is an error.
+
 ## Rule Options
 
 Many rules accept options beyond `enabled` and `severity` — each rule's
@@ -369,6 +374,24 @@ content-paths:
 ```
 
 Matched files are analyzed by all `content-*` rules.
+
+## Codex Instruction Analysis
+
+The optional `codex-instructions` mapping describes one Codex project root/cwd
+projection shared by `tree --codex-instructions` and the opt-in
+`codex-project-instructions` rule. The root is the supplied repository path.
+
+```yaml
+codex-instructions:
+  cwd: services/payments
+  project_doc_max_bytes: 65536
+  project_doc_fallback_filenames: [TEAM_GUIDE.md]
+```
+
+Omit either `project_doc_*` value, or set it to `null`, to use in-scope project
+TOML followed by assumed Codex defaults. These analysis inputs do not edit
+Codex's settings. See [Codex project instructions](rules/codex-project-instructions.md)
+for the selection model, byte accounting, trust assumptions, and CI setup.
 
 ## External Content
 

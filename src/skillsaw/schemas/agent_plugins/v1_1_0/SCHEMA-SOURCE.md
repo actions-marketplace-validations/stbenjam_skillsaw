@@ -1,7 +1,8 @@
-# Agent Plugins 1.1.0 working-draft schemas
+# Agent Plugins 1.1.0 schemas
 
-These schemas are copied byte-for-byte from revision
-[`ff8ab5e392cc87bd88d87c060815a87490e51003`](https://github.com/agentplugins/agent-plugins-spec/tree/ff8ab5e392cc87bd88d87c060815a87490e51003/schemas/1.1.0)
+The manifest, MCP and hooks schemas are copied byte-for-byte from release
+tag `v1.1.0`, revision
+[`3d00b03add3144cf21697ece5b233cb2af41d886`](https://github.com/agentplugins/agent-plugins-spec/tree/3d00b03add3144cf21697ece5b233cb2af41d886/schemas/1.1.0)
 of the canonical Agent Plugins specification repository. Schemas and source
 code in that repository are licensed under Apache-2.0.
 

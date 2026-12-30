@@ -1,9 +1,14 @@
 # skillsaw configuration
 # https://github.com/stbenjam/skillsaw
 
-version: "0.21.0"
+version: "0.25.0"
 
 rules:
+
+  # Portable hooks.json must declare supported events and valid command handlers
+  agent-plugin-hooks-valid:
+    enabled: auto
+    severity: error
 
   # Agent Plugins plugin.json and skills location must conform to a supported schema
   agent-plugin-json-valid:
@@ -105,7 +110,7 @@ rules:
     enabled: auto
     severity: error
 
-  # Agent files must have valid frontmatter with name and description
+  # Agent files need valid frontmatter and description; project agents also need name
   claude-agent-frontmatter:
     enabled: true
     severity: error
@@ -113,7 +118,7 @@ rules:
   # Command files must have valid frontmatter with description
   claude-command-frontmatter:
     enabled: true
-    severity: error
+    severity: warning
 
   # Command Name section should be 'plugin-name:command-name'
   claude-command-name-format:
@@ -128,6 +133,11 @@ rules:
   # Command files should have Name, Synopsis, Description, and Implementation sections
   claude-command-sections:
     enabled: false
+    severity: warning
+
+  # Claude skill and command fields must use the hyphenated spelling Claude Code reads
+  claude-frontmatter-spelling:
+    enabled: auto
     severity: warning
 
   # Claude Code hooks.json must be valid JSON with proper hook configuration structure
@@ -223,6 +233,11 @@ rules:
     enabled: auto
     severity: error
 
+  # Codex HTTP MCP servers must use http_headers instead of ignored headers
+  codex-mcp-headers:
+    enabled: auto
+    severity: warning
+
   # Validate skill openai.yaml and catalog-compatible plugin metadata
   codex-openai-metadata:
     enabled: auto
@@ -240,6 +255,11 @@ rules:
   # Only plugin.json belongs in .codex-plugin/
   codex-plugin-structure:
     enabled: auto
+    severity: warning
+
+  # Diagnose Codex instruction selection and the cumulative project byte limit
+  codex-project-instructions:
+    enabled: false
     severity: warning
 
   # Detect banned or deprecated model names, APIs, and custom patterns
@@ -369,6 +389,7 @@ rules:
     # min-directive-words: 4
     # min-line-distance: 4
     # similarity-max-directives: 1500
+    # gate-action-overlap: 0.5
     # extra-clusters: {}
 
   # Warn about markdown sections longer than ~500 tokens
@@ -448,6 +469,12 @@ rules:
     severity: error
     # report-unknown-fields: false
 
+  # Copilot hook files must use known events and handlers Copilot can run
+  copilot-hooks-valid:
+    enabled: auto
+    severity: error
+    # extra-events: []
+
   # Cursor hooks must use known events and valid commands; project hooks require version 1
   cursor-hooks-valid:
     enabled: auto
@@ -479,6 +506,16 @@ rules:
   devin-skill-valid:
     enabled: auto
     severity: error
+
+  # Goose recipe metadata, parameters and extensions must have valid shapes
+  goose-recipe-valid:
+    enabled: false
+    severity: error
+
+  # Literal local Goose subrecipe paths should exist inside the lint root
+  goose-subrecipe-references:
+    enabled: false
+    severity: warning
 
   # .grok/agents/*.md must declare a name and a description in frontmatter
   grok-agent-valid:
@@ -549,6 +586,21 @@ rules:
     enabled: auto
     severity: warning
 
+  # Kiro JSON and Markdown agents must use valid syntax and documented field types
+  kiro-agent-valid:
+    enabled: false
+    severity: error
+
+  # Kiro workspace and agent MCP entries must use documented field types
+  kiro-mcp-valid:
+    enabled: false
+    severity: error
+
+  # Literal local Kiro prompt, resource, and steering references should exist
+  kiro-references:
+    enabled: false
+    severity: warning
+
   # Repository should not enable non-allowlisted MCP servers
   mcp-prohibited:
     enabled: false
@@ -565,6 +617,7 @@ rules:
     enabled: auto
     severity: error
     # registry-types: []
+    # allow-private-remotes: false
 
   # MCP Registry server versions should use strict Semantic Versioning 2.0.0
   mcp-registry-version-semver:
@@ -585,7 +638,7 @@ rules:
     # extra-handler-fields: []
     # extra-group-keys: []
 
-  # Native OpenClaw manifests must declare an id and object configSchema
+  # Native OpenClaw manifests must declare valid identity, configSchema, and themes
   openclaw-manifest-valid:
     enabled: false
     severity: error
@@ -618,8 +671,18 @@ rules:
     enabled: auto
     severity: warning
 
+  # Pi MCP servers must use supported field types and transports
+  pi-mcp-valid:
+    enabled: false
+    severity: warning
+
   # Literal Pi resource paths should exist in the assembled checkout
   pi-resource-paths:
+    enabled: false
+    severity: warning
+
+  # Pi project settings should match the Pi 1.11.0 settings schema
+  pi-settings-schema:
     enabled: false
     severity: warning
 
@@ -644,6 +707,16 @@ rules:
   # Validate promptfoo eval YAML config structure and file references
   promptfoo-valid:
     enabled: auto
+    severity: error
+
+  # Validate .ruler/ruler.toml against the Ruler 0.3.44 configuration shape
+  ruler-config-valid:
+    enabled: false
+    severity: error
+
+  # Validate common Rulesync 32.0.0 rule frontmatter and project configuration fields
+  rulesync-source-valid:
+    enabled: false
     severity: error
 
   # Require an allowlist for dynamic context commands that execute shell code while loading agent context
@@ -680,6 +753,31 @@ rules:
     severity: error
     # extra-source-types: []
 
+  # ZCode subagents must declare a name and a description in frontmatter
+  zcode-agent-valid:
+    enabled: auto
+    severity: error
+
+  # ZCode .zcode/config.json hooks and MCP servers must match ZCode's schema
+  zcode-config-valid:
+    enabled: auto
+    severity: error
+
+  # ZCode plugin hooks must use ZCode's events and command/process handlers
+  zcode-hooks-valid:
+    enabled: auto
+    severity: error
+
+  # A ZCode marketplace.json must parse, be named, and list installable local plugins
+  zcode-marketplace-json-valid:
+    enabled: auto
+    severity: error
+
+  # A .zcode-plugin/plugin.json must be a manifest ZCode's loader accepts
+  zcode-plugin-json-valid:
+    enabled: auto
+    severity: error
+
 # Load custom rules from these files
 custom-rules: []
 
@@ -699,6 +797,9 @@ exclude:
 
 # Additional markdown files to run content rules on (glob format)
 content-paths: []
+
+# Assert Rulesync owns its configured conventional modular rule outputs
+rulesync-generated: false
 
 # Report findings in external content (autofix never rewrites it)
 lint-external-content: true

@@ -7,6 +7,7 @@ from __future__ import annotations
 import fnmatch
 import logging
 import os
+from functools import cached_property
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, TYPE_CHECKING, Tuple
@@ -19,6 +20,7 @@ from .blocks import (
     AgentBlock,
     AgentMemoryBlock,
     AgentMemoryIndexBlock,
+    AgentPluginHooksBlock,
     AgentPluginMcpBlock,
     AgentsMdBlock,
     AntigravityAgentBlock,
@@ -39,6 +41,7 @@ from .blocks import (
     CommandBlock,
     ContextFileBlock,
     CopilotAgentBlock,
+    CopilotHooksBlock,
     CopilotPromptBlock,
     CursorCommandBlock,
     CursorHooksBlock,
@@ -60,6 +63,14 @@ from .blocks import (
     GrokPluginHooksBlock,
     GrokRuleBlock,
     HooksBlock,
+    ZCodeAgentBlock,
+    ZCodeCommandBlock,
+    ZCodeConfigHooksBlock,
+    ZCodeConfigMcpBlock,
+    ZCodeInlineHooksBlock,
+    ZCodeInlineMcpBlock,
+    ZCodeMcpBlock,
+    ZCodePluginHooksBlock,
     InstructionBlock,
     McpBlock,
     McpRegistryNpmPackageBlock,
@@ -94,14 +105,29 @@ from .formats.codex import (
 )
 from .formats.codex_manifest import codex_manifest_view
 from .discovery import AGENT_MEMORY_DIR, AGENT_MEMORY_INDEX
+from .discovery.claude import claude_declared_mcp_files
+from .discovery.copilot import hook_files as copilot_hook_files
 from .discovery.excludes import is_root_or_ancestor_excluded
+from .discovery.codex_instructions import probe_file
 from .discovery.opencode import contained_instruction_globs
+from .discovery.kiro import local_reference as kiro_local_reference
+from .blocks.kiro import (
+    KiroJsonAgentBlock,
+    KiroMarkdownAgentBlock,
+    KiroMcpBlock,
+    KiroPromptFileBlock,
+    KiroSteeringBlock,
+)
 from .lint_target import OpenClawPluginNode, OpenClawPluginConfigNode, OpenClawPackageConfigNode
 from .blocks.json_config import OpenClawInlineMcpBlock
 from .formats.openclaw import MANIFEST, contained_file, inline_mcp_servers
+from .discovery.agent_plugins import declared_schema
+from .formats.agent_plugins import HOOKS_VERSION, agent_plugin_schema_id
 from .blocks.pi import PiPackageNode, PiPackageBlock
+from .discovery.pi import package_resources
 from .pi_tree import attach_pi_resources, attach_pi_projects, attach_pi_prompts
-from .formats import antigravity, devin, grok, muse, cursor
+from .goose_tree import attach_goose_recipes
+from .formats import antigravity, devin, grok, muse, cursor, zcode
 from .blocks.cursor import (
     CursorAgentBlock,
     CursorPluginNode,
@@ -122,6 +148,7 @@ from .paths import (
     safe_exists,
     safe_is_dir,
     safe_is_file,
+    safe_is_symlink,
     safe_resolve,
 )
 from .formats.promptfoo import (
@@ -145,6 +172,9 @@ from .lint_target import (
     GrokMarketplaceIndexNode,
     GrokPluginConfigNode,
     GrokPluginNode,
+    ZCodeMarketplaceConfigNode,
+    ZCodePluginConfigNode,
+    ZCodePluginNode,
     MarketplaceConfigNode,
     MarketplaceNode,
     PluginNode,
@@ -166,6 +196,8 @@ _CLINE_EXCLUDED_DIRS = frozenset({"workflows", "hooks", "skills"})
 # where to stand aside, so "which loop owns this file" has one answer rather
 # than two that can disagree — and disagreeing drops the file from the tree.
 _EDITOR_GLOBS = (
+    (".kiro", "steering", "**/*.md", "KiroSteeringBlock"),
+    (".kiro", "agents", "**/*.md", "KiroMarkdownAgentBlock"),
     (".cursor", "rules", "**/*.mdc", "CursorRuleBlock"),
     (".cursor", "commands", "**/*.md", "CursorCommandBlock"),
     (".cursor", "agents", "**/*.md", "CursorAgentBlock"),
@@ -225,6 +257,7 @@ _APM_CONTENT_GLOBS = (
     ("prompts", "*.md", PromptBlock),
     ("chatmodes", "*.md", ChatmodeBlock),
     ("context", "*.md", ContextFileBlock),
+    ("memory", "*.memory.md", ContextFileBlock),
 )
 
 
@@ -241,6 +274,12 @@ class _TreeBuildState:
     repo_root: Path
     seen: Set[Path] = field(default_factory=set)
     seen_roles: Set[Tuple[Path, type]] = field(default_factory=set)
+    # Native roles normally exclude extra prose for the physical file.
+    # Independent generator views reserve only their discovered path, so
+    # explicitly selected aliases can retain different raw/reference views.
+    extra_content_files: Set[Path] = field(default_factory=set)
+    extra_content_paths: Set[Path] = field(default_factory=set)
+    content_alias_files: Set[Path] = field(default_factory=set)
     # Two indexes over ``seen_roles``, written beside it: "is this file
     # already in the tree as hooks / as MCP" is asked once per plugin, and
     # scanning every role on each question is O(plugins x blocks) on a
@@ -251,9 +290,18 @@ class _TreeBuildState:
     opencode_configs: List[OpenCodeConfigBlock] = field(default_factory=list)
     pi_prompts: List[Tuple[LintTarget, Path, Optional[Path]]] = field(default_factory=list)
 
+    @cached_property
+    def portable_skill_dirs(self) -> Set[Path]:
+        """Physical skill identities retained for non-Pi consumers."""
+        return {
+            resolved
+            for path in self.context.skills
+            if (resolved := self.context.resolve_path(path)) is not None
+        }
+
     def resolve_repo_path(self, path: Path) -> Path | None:
         """Resolve *path* only when repository containment is safe."""
-        return contained_resolve(path, self.repo_root)
+        return contained_resolve(path, self.repo_root, self.context.resolve_path)
 
     def add_block(
         self,
@@ -267,13 +315,18 @@ class _TreeBuildState:
         resolved = self.resolve_repo_path(p)
         if (
             resolved is None
-            or resolved in self.seen
-            or not safe_exists(resolved)
+            or (
+                resolved in self.seen
+                and (resolved not in self.content_alias_files or p in self.extra_content_paths)
+            )
+            # Inventory nodes may represent directories (Pi extensions do),
+            # but special files must never reach a blocking prose read.
+            or not (safe_is_file(resolved) or safe_is_dir(resolved))
             or self.context.is_path_excluded(p)
         ):
             return
         self.seen.add(resolved)
-        self._record_role(resolved, block_cls)
+        self._record_role(resolved, block_cls, p)
         block = block_cls(path=p)
         block.plugin_owner = owner
         block.content_suppressed = content_suppressed
@@ -286,15 +339,35 @@ class _TreeBuildState:
         block_cls: type,
         owner: Path | None = None,
         content_suppressed: bool = False,
+        preserve_content_aliases: bool = False,
+        reserve_extra_content: bool = True,
+        file_inventory: bool = False,
     ) -> Optional[LintTarget]:
-        """Attach a structured document once for each parser role.
+        """Attach a document once for each parser role.
 
         A JSON document may legitimately contain both hooks and MCP servers.
         Path-only deduplication would hide whichever parser runs second, while
         role-aware deduplication still prevents duplicate findings when two
         discovery paths select the same parser.
+
+        ``preserve_content_aliases`` keeps separately configured prose views
+        available without reattaching this native path as generic prose.
+        An inventory-only role sets ``reserve_extra_content=False`` because
+        it does not replace a configured prose view of the file.
+        ``file_inventory`` preserves each lexical entry, including contained
+        dangling file links, so filename/read diagnostics survive aliases.
+        It does not admit other non-file entries.
         """
-        if self._claim_parser_role(p, block_cls) is None:
+        if (
+            self._claim_parser_role(
+                p,
+                block_cls,
+                preserve_content_aliases,
+                reserve_extra_content,
+                file_inventory,
+            )
+            is None
+        ):
             return None
         block = block_cls(path=p)
         block.plugin_owner = owner
@@ -315,38 +388,88 @@ class _TreeBuildState:
         parent.children.append(block)
         return block
 
-    def _claim_parser_role(self, p: Path, block_cls: type) -> Optional[Path]:
+    def add_codex_config(self, parent: LintTarget, path: Path) -> Optional[CodexConfigBlock]:
+        """Attach a project config with all of its structured roles."""
+        return _add_codex_config(self, parent, path)
+
+    def add_codex_hooks(self, parent: LintTarget, path: Path) -> None:
+        """Attach project JSON hooks under the shared ownership and deduplication rules."""
+        _add_project_hooks(self, parent, path, CodexHooksBlock)
+
+    def _claim_parser_role(
+        self,
+        p: Path,
+        block_cls: type,
+        preserve_content_aliases: bool = False,
+        reserve_extra_content: bool = True,
+        file_inventory: bool = False,
+    ) -> Optional[Path]:
         """Claim one parser role over *p*, or ``None`` if it is not ours.
 
-        Containment, existence, exclusion and role deduplication, in that
+        Containment, exclusion, file kind and role deduplication, in that
         order — the contract both attachment paths share.
         """
         resolved = self.resolve_repo_path(p)
         if resolved is None:
             return None
-        role = (resolved, block_cls)
-        if (
-            role in self.seen_roles
-            or not safe_is_file(resolved)
-            or self.context.is_path_excluded(p)
+        role_path = p if file_inventory else resolved
+        role = (role_path, block_cls)
+        if self.context.is_path_excluded(p):
+            return None
+        if not safe_is_file(resolved) and not (
+            file_inventory and safe_is_symlink(p) and not safe_exists(resolved)
         ):
+            return None
+        if preserve_content_aliases:
+            # A source may already have a native instruction/config role.
+            # Keep every attached lexical path reserved, but release its
+            # physical identity so a configured alias can retain its own
+            # relative references and raw prose view.
+            self.content_alias_files.add(resolved)
+            self.extra_content_files.discard(resolved)
+        if reserve_extra_content:
+            self.extra_content_paths.add(p)
+        if role in self.seen_roles:
             return None
         # seen_roles only — never the path-only ``seen`` set: a manifest can
         # declare ``hooks``/``mcpServers`` at any in-plugin markdown file,
         # and poisoning ``seen`` would drop that file from every content
         # rule that attaches later.
-        self._record_role(resolved, block_cls)
+        self._record_role(resolved, block_cls, p, reserve_extra_content, role_path=role_path)
         return resolved
 
-    def _record_role(self, resolved: Path, block_cls: type) -> None:
-        """Record one attached role, and index it by the two roles asked about."""
-        self.seen_roles.add((resolved, block_cls))
-        # Antigravity's named-hook dialect must not suppress another host's
-        # parser. Shared commands are deduplicated by the hook scanners.
-        if issubclass(block_cls, HooksBlock) and block_cls is not AntigravityHooksBlock:
+    def _record_role(
+        self,
+        resolved: Path,
+        block_cls: type,
+        path: Path,
+        reserve_extra_content: bool = True,
+        *,
+        role_path: Optional[Path] = None,
+    ) -> None:
+        """Index an attached role and the extra-prose view it replaces."""
+        self.seen_roles.add((role_path if role_path is not None else resolved, block_cls))
+        if reserve_extra_content:
+            self.extra_content_paths.add(path)
+            if resolved not in self.content_alias_files:
+                self.extra_content_files.add(resolved)
+        # A distinct dialect (Antigravity's named hooks, Agent Plugins'
+        # flat commands) must not suppress another host's parser. Shared
+        # commands are deduplicated by the hook scanners.
+        if issubclass(block_cls, HooksBlock) and not block_cls.distinct_dialect:
             self.hooks_paths.add(resolved)
         elif issubclass(block_cls, McpBlock):
             self.mcp_paths.add(resolved)
+
+    def add_skill_entrypoint(self, node: SkillNode) -> None:
+        """Keep one skill parser even when another host reads the file as a command."""
+        path = node.path / "SKILL.md"
+        resolved = self.resolve_repo_path(path)
+        if resolved in self.seen:
+            node.entrypoint_alias = True
+            self.add_parser_block(node, path, SkillBlock)
+        else:
+            self.add_block(node, path, SkillBlock)
 
     def add_skill_references(
         self,
@@ -368,10 +491,10 @@ class _TreeBuildState:
         refs_dir = skill_path / "references"
         if not refs_dir.is_dir():
             return
-        root = safe_resolve(containment_root) if containment_root is not None else None
+        root = self.context.resolve_path(containment_root) if containment_root is not None else None
         for ref_file in sorted(refs_dir.glob("*.md")):
             if root is not None:
-                resolved = safe_resolve(ref_file)
+                resolved = self.context.resolve_path(ref_file)
                 if resolved is None or not resolved.is_relative_to(root):
                     continue
             self.add_block(skill_node, ref_file, SkillRefBlock, owner=owner)
@@ -391,9 +514,9 @@ class _TreeBuildState:
         # there is no file to attach.
         if not safe_is_file(path) or self.context.is_path_excluded(path):
             return
-        resolved = safe_resolve(path)
-        root = safe_resolve(containment_root)
-        owner = safe_resolve(metadata_root)
+        resolved = self.context.resolve_path(path)
+        root = self.context.resolve_path(containment_root)
+        owner = self.context.resolve_path(metadata_root)
         if (
             resolved is None
             or root is None
@@ -419,8 +542,10 @@ def _attached_as_hooks(state: _TreeBuildState, path: Path) -> bool:
 
     Every hooks class is read by the same security rules, so which one a
     file arrived under does not matter here — a second block for it would
-    report each of its commands twice. The generic root attach and the
-    Claude branch both run before a Codex manifest's declared files, and a
+    report each of its commands twice. A ``distinct_dialect`` class is
+    not indexed: its reading stands in for no other host's, so this never
+    returns True for it. The generic root attach and the Claude branch both
+    run before a Codex manifest's declared files, and a
     manifest may name any of the files they placed: the project layer's
     ``.codex/hooks.json``, the conventional ``hooks/hooks.json``, or
     another tool's ``.muse/hooks.json`` or ``.cursor/hooks.json``.
@@ -449,19 +574,21 @@ def _add_project_hooks(
     path: Path,
     block_cls: type,
 ) -> None:
-    """Keep the first conventional parser and Antigravity's distinct reading.
+    """Keep the first conventional parser, plus any ``distinct_dialect`` reading.
 
     Symlinked files can serve several hosts. Conventional readers retain
-    their first-host ownership; Antigravity also attaches because its named
-    hooks can expose additional handlers. The security rules scan the union
+    their first-host ownership; a distinct dialect (Antigravity's named
+    hooks) also attaches because it can expose additional handlers. The security rules scan the union
     of those readings and report shared handlers once.
     """
-    if block_cls is not AntigravityHooksBlock and _attached_as_hooks(state, path):
+    if not block_cls.distinct_dialect and _attached_as_hooks(state, path):
         return
     state.add_parser_block(root, path, block_cls)
 
 
-def _add_codex_config(state: _TreeBuildState, root: LintTarget, path: Path) -> None:
+def _add_codex_config(
+    state: _TreeBuildState, root: LintTarget, path: Path
+) -> Optional[CodexConfigBlock]:
     """Attach a ``.codex/config.toml``, and its ``[hooks]`` tables under it.
 
     Two committed executable surfaces in one file. Codex reads lifecycle
@@ -483,6 +610,16 @@ def _add_codex_config(state: _TreeBuildState, root: LintTarget, path: Path) -> N
     report the failure on — a config Codex cannot read stops it starting in
     the project at all.
     """
+    candidate = probe_file(
+        path,
+        state.context.root_path,
+        resolve=state.context.resolve_path,
+        is_excluded=state.context.is_path_excluded,
+    )
+    if candidate is None or candidate.issue:
+        return
+    if not state.context.lint_external_content and state.context.is_externally_sourced(path):
+        return
     config = state.add_parser_block(root, path, CodexConfigBlock)
     if config is None:
         return
@@ -492,14 +629,15 @@ def _add_codex_config(state: _TreeBuildState, root: LintTarget, path: Path) -> N
     # twice. ``hooks.json`` and ``config.toml`` are two paths, so a directory
     # carrying both keeps a block for each — Codex merges them.
     if _attached_as_hooks(state, path):
-        return
+        return config
     data, error = config.raw_data, config.parse_error
     document = codex_config_hooks(data) if data is not None else None
     if error is None and document is None:
-        return
+        return config
     state.attach_prebuilt(
         config, CodexConfigHooksBlock(path=path, inline_data=document, toml_error=error)
     )
+    return config
 
 
 def _claim_attached_hooks(
@@ -537,7 +675,7 @@ def _claim_attached_hooks(
             isinstance(child, HooksBlock)
             and (block_cls is None or type(child) is block_cls)
             and child.plugin_owner is None
-            and safe_resolve(child.path) == resolved
+            and state.context.resolve_path(child.path) == resolved
         ):
             child.plugin_owner = owner
     return True
@@ -553,12 +691,12 @@ def _attach_apm_skills(
         return
 
     for skill_path in state.context.skills:
-        if not (safe_resolve(skill_path) or skill_path).is_relative_to(
-            safe_resolve(apm_skills) or apm_skills
+        if not (state.context.resolve_path(skill_path) or skill_path).is_relative_to(
+            state.context.resolve_path(apm_skills) or apm_skills
         ):
             continue
         skill_node = SkillNode(path=skill_path)
-        state.add_block(skill_node, skill_path / "SKILL.md", SkillBlock)
+        state.add_skill_entrypoint(skill_node)
         state.add_skill_references(skill_node, skill_path)
         apm_node.children.append(skill_node)
 
@@ -620,8 +758,12 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
             return AgentsMdBlock
         return _INSTRUCTION_FILE_BLOCK_TYPES.get(path.name, InstructionBlock)
 
+    # Every realpath of the build goes through the context's memo: the
+    # plugin loop, prose attach and containment checks ask about the same
+    # directories the provenance probes already resolved.
+    resolve = context.resolve_path
     root = LintTarget(path=context.root_path)
-    repo_root = safe_resolve(context.root_path)
+    repo_root = resolve(context.root_path)
     if repo_root is None:
         message = f"Repository root could not be resolved: {context.root_path}"
         if message not in context.lint_tree_errors:
@@ -648,7 +790,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         _record_walk_error(error)
 
     apm_source_root = (
-        (safe_resolve((context.root_path / ".apm")) or (context.root_path / ".apm"))
+        (resolve((context.root_path / ".apm")) or (context.root_path / ".apm"))
         if context.has_apm
         else None
     )
@@ -657,7 +799,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         """Return whether *p* belongs to the active APM source tree."""
         if apm_source_root is None:
             return False
-        resolved = safe_resolve(p) or p
+        resolved = resolve(p) or p
         return resolved == apm_source_root or resolved.is_relative_to(apm_source_root)
 
     # Editor directories the loops below will actually walk. Discovery drops
@@ -673,7 +815,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
     antigravity_roots = {
         resolved
         for directory in context.antigravity_workspace_roots()
-        if (resolved := safe_resolve(directory)) is not None
+        if (resolved := resolve(directory)) is not None
     }
     eligible_tool_dirs = {
         editor: (
@@ -682,7 +824,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
             else {
                 resolved
                 for directory in context.agent_tool_dirs(editor)
-                if (resolved := safe_resolve(directory)) is not None
+                if (resolved := resolve(directory)) is not None
             }
         )
         for editor in {editor for editor, _sub, _pattern, _cls in _EDITOR_GLOBS}
@@ -728,7 +870,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
                         continue
                     if not fnmatch.fnmatch(candidate.name, pattern.rsplit("/", 1)[-1]):
                         continue
-                    editor_dir = safe_resolve(Path(*parts[: index + 1]))
+                    editor_dir = resolve(Path(*parts[: index + 1]))
                     if editor_dir is not None and editor_dir in eligible_tool_dirs[editor]:
                         return True
             return False
@@ -737,7 +879,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         # file. Let the canonical target's owner win too, or the early
         # instruction sweep claims the resolved path and suppresses structural
         # validation when the editor loop arrives later.
-        resolved = safe_resolve(p)
+        resolved = resolve(p)
         return _lexically_claimed(p) or (resolved is not None and _lexically_claimed(resolved))
 
     # APM's Copilot target compiles `.apm/<kind>/` into the root
@@ -747,7 +889,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
     # repository with no `.apm/prompts/` is authored content and stays.
     apm_compiled_github: Set[Path] = set()
     if context.has_apm and context.apm_targets("copilot"):
-        root_github = safe_resolve(context.root_path / ".github")
+        root_github = resolve(context.root_path / ".github")
         for kind in ("agents", "prompts", "chatmodes", "instructions"):
             if root_github is not None and (context.root_path / ".apm" / kind).is_dir():
                 apm_compiled_github.add(root_github / kind)
@@ -773,7 +915,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
 
     def _is_apm_compiled_github(path: Path) -> bool:
         """Whether *path* is APM output rather than authored content."""
-        resolved = safe_resolve(path)
+        resolved = resolve(path)
         return resolved is not None and resolved in apm_compiled_github
 
     # Nearest package ownership, with the roots resolved once per context.
@@ -790,12 +932,13 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         attached once as the Agent Plugins parser role, so a second parser
         role here would duplicate every policy and security finding.
         """
-        return agent_plugin_mcp is not None and safe_resolve(path) == agent_plugin_mcp
+        return agent_plugin_mcp is not None and resolve(path) == agent_plugin_mcp
 
     def _add_contained_plugin_block(
         parent: (
             CodexPluginConfigNode
             | GrokPluginConfigNode
+            | ZCodePluginConfigNode
             | AgentPluginConfigNode
             | AntigravityPluginConfigNode
         ),
@@ -809,8 +952,8 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         declaration, so nothing else has checked where they resolve to. A
         symlink would otherwise read an external file under an in-repo path.
         """
-        root = safe_resolve(parent.plugin_dir)
-        resolved = safe_resolve(p)
+        root = resolve(parent.plugin_dir)
+        resolved = resolve(p)
         if root is None or resolved is None or not resolved.is_relative_to(root):
             return
         state.add_parser_block(parent, p, block_cls, owner=owner)
@@ -826,7 +969,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         ``seen_plugin_dirs`` is fully populated before the plugin loop makes
         the first call here.
         """
-        resolved = safe_resolve(candidate)
+        resolved = resolve(candidate)
         if resolved is None:
             return False
         for ancestor in resolved.parents:
@@ -836,16 +979,22 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
                 return False
         return False
 
-    def _add_plugin_prose(parent: LintTarget, plugin_dir: Path, owner: Path) -> None:
+    def _add_plugin_prose(
+        parent: LintTarget,
+        plugin_dir: Path,
+        owner: Path,
+        skip: frozenset[Path] = frozenset(),
+    ) -> None:
         """The one prose attach for every plugin container.
 
         ``commands/``, ``agents/``, ``rules/`` and README follow the same
         conventions across plugin ecosystems, so every claimed directory gets
         them here — the content and security rules must read this prose
         whoever owns it. Containment as in ``_add_contained_plugin_block``: a symlink
-        would pull an external file under an in-repo name.
+        would pull an external file under an in-repo name. ``skip`` holds
+        resolved paths another role declared; they attach under that role.
         """
-        plugin_resolved = safe_resolve(plugin_dir)
+        plugin_resolved = resolve(plugin_dir)
         if plugin_resolved is None:
             return
 
@@ -865,18 +1014,25 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
             except OSError:
                 continue
             for md in files:
-                if _contained(md):
+                if _contained(md) and not (skip and resolve(md) in skip):
                     state.add_block(parent, md, block_cls, owner=owner)
         readme = plugin_dir / "README.md"
         if _contained(readme):
             state.add_block(parent, readme, ReadmeBlock, owner=owner)
 
-    # --- Root-level instruction files (skip .apm/ — handled in APM section) ---
+    # --- Instruction files; defer semantic owners to their attachment passes ---
     # Only Devin Desktop reads ``agents.md`` case-insensitively, so that
     # spelling is an instruction file only where the repository carries other
     # Devin evidence; elsewhere ``docs/agents.md`` is a documentation page.
     devin_desktop = RepositoryType.DEVIN in context.repo_types
+    codex_overrides: list[Path] = []
     for f in context.instruction_files:
+        if f.name == "AGENTS.override.md":
+            candidate = probe_file(f, context.root_path, resolve=resolve, is_excluded=_is_excluded)
+            if candidate is None or candidate.issue:
+                continue
+            codex_overrides.append(f)
+            continue
         if _is_in_apm_source(f) or _claimed_by_an_editor_dir(f):
             continue
         if not devin_desktop and devin.is_desktop_agents_spelling(f.name):
@@ -898,7 +1054,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
     # Prefer the portable parser role so ecosystem-neutral policy rules see
     # the executable surface once rather than reporting duplicate findings.
     root_agent_plugin_mcp = (
-        safe_resolve(context.root_path / "mcp.json") if repo_root in agent_plugin_roots else None
+        resolve(context.root_path / "mcp.json") if repo_root in agent_plugin_roots else None
     )
     root_native_mcp = context.root_path / ".mcp.json"
     if not _shadowed_by_agent_plugin_mcp(root_native_mcp, root_agent_plugin_mcp):
@@ -912,7 +1068,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
     for server_json in registry_servers:
         state.add_parser_block(root, server_json, McpRegistryServerBlock)
     if registry_servers:
-        for package_json in context.package_json_paths():
+        for package_json in context.mcp_registry_package_json_paths():
             state.add_parser_block(root, package_json, McpRegistryNpmPackageBlock)
 
     # --- Editor-owned content directories (Cursor, Copilot/VS Code, Cline) ---
@@ -1055,6 +1211,10 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
                 content_suppressed=_is_apm_compiled_github(directory),
             )
 
+    # Copilot reads hooks from the repository root's ``.github/`` only.
+    for hooks_file in copilot_hook_files(context.root_path):
+        _add_project_hooks(state, root, hooks_file, CopilotHooksBlock)
+
     for vscode_dir in context.agent_tool_dirs(".vscode"):
         state.add_parser_block(root, vscode_dir / "mcp.json", VsCodeMcpBlock)
 
@@ -1065,8 +1225,8 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
     # ``RepositoryType.CODEX_PROJECT`` detection reads: detection agrees with
     # attachment.
     for codex_dir in context.agent_tool_dirs(CODEX_DIR_NAME):
-        _add_project_hooks(state, root, codex_dir / CODEX_HOOKS_FILENAME, CodexHooksBlock)
-        _add_codex_config(state, root, codex_dir / CODEX_CONFIG_FILENAME)
+        state.add_codex_hooks(root, codex_dir / CODEX_HOOKS_FILENAME)
+        state.add_codex_config(root, codex_dir / CODEX_CONFIG_FILENAME)
 
     for muse_dir in context.agent_tool_dirs(muse.TOOL_DIR_NAME):
         _add_project_hooks(state, root, muse_dir / muse.HOOKS_FILENAME, MuseHooksBlock)
@@ -1095,6 +1255,20 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         # there is no ``.grok/mcp.json`` — so it is attached under its own
         # parser role rather than as prose, and one block per resolved file.
         state.add_parser_block(root, grok_dir / grok.CONFIG_FILENAME, GrokConfigBlock)
+
+    # ZCode reads ``.zcode/`` in every directory from the session's working
+    # directory up to the git root, so a package's own layer is live and the
+    # walk-backed lookup finds it. Commands are read recursively and agents
+    # flat; ``skills/`` arrives through ``CONVENTIONAL_SKILL_DIRS`` and
+    # ``NESTED_TOOL_SKILL_DIRS``. ``config.json`` is one file carrying two
+    # parser roles, hooks and MCP servers.
+    for zcode_dir in context.agent_tool_dirs(zcode.TOOL_DIR_NAME):
+        _add_glob(root, zcode_dir / zcode.COMMANDS_DIR_NAME, "**/*.md", ZCodeCommandBlock)
+        for pattern in zcode.AGENT_GLOBS:
+            _add_glob(root, zcode_dir / zcode.AGENTS_DIR_NAME, pattern, ZCodeAgentBlock)
+        config_json = zcode_dir / zcode.CONFIG_FILENAME
+        state.add_parser_block(root, config_json, ZCodeConfigHooksBlock)
+        state.add_parser_block(root, config_json, ZCodeConfigMcpBlock)
 
     # Antigravity reads a customization root — ``.agents/``, ``.agent/``,
     # ``_agents/`` or ``_agent/`` — walking *up* from the directory it was
@@ -1189,9 +1363,9 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         a connection, and the local checkout contains no stable content to
         inspect for them.
 
-        This runs after every ordinary content attachment. A configured glob
-        may select a skill, command, editor rule, or OpenCode agent, and its
-        structural owner must claim it before path-only content deduplication.
+        A configured glob may also select a skill, command, editor rule, or
+        OpenCode agent. Those structural owners attach first and keep their
+        roles through path-only content deduplication.
         """
         searched: Set[Tuple[Path, str]] = set()
         searches: List[Tuple[Path, str]] = []
@@ -1310,10 +1484,34 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
             _add_glob(root, devin_dir / "rules", "**/*.md", DevinRuleBlock)
             state.add_block(root, devin_dir / "global_rules.md", DevinGlobalRuleBlock)
 
-    kiro_steering = context.root_path / ".kiro" / "steering"
-    if kiro_steering.is_dir():
-        for md in sorted(kiro_steering.glob("*.md")):
-            state.add_block(root, md, InstructionBlock)
+    def _kiro_prompt_file(agent: KiroJsonAgentBlock) -> Optional[Path]:
+        prompt = (agent.raw_data or {}).get("prompt")
+        if not isinstance(prompt, str) or not prompt.startswith("file://"):
+            return None
+        target = kiro_local_reference(
+            prompt[7:],
+            agent.path.parent,
+            repo_root,
+            resolve=context.resolve_path,
+            is_excluded=context.is_path_excluded,
+        )
+        return target if target is not None and safe_is_file(target) else None
+
+    kiro_agents = []
+    for kiro_dir in context.agent_tool_dirs(".kiro"):
+        _add_glob(root, kiro_dir / "steering", "**/*.md", KiroSteeringBlock)
+        for agent_file in _readable_matches(kiro_dir / "agents", "**/*.json"):
+            agent = state.add_parser_block(root, agent_file, KiroJsonAgentBlock)
+            if agent is not None:
+                kiro_agents.append(agent)
+        # A Markdown file a JSON agent names as its ``file://`` prompt is that
+        # agent's prompt, not an agent of its own; the prompt pass below
+        # attaches it once the specific content owners have claimed theirs.
+        prompt_files = {_kiro_prompt_file(agent) for agent in kiro_agents}
+        for match in _readable_matches(kiro_dir / "agents", "**/*.md"):
+            if context.resolve_path(match) not in prompt_files and safe_is_file(match):
+                state.add_block(root, match, KiroMarkdownAgentBlock)
+        state.add_parser_block(root, kiro_dir / "settings" / "mcp.json", KiroMcpBlock)
 
     state.add_block(root, context.root_path / ".windsurfrules", InstructionBlock)
 
@@ -1364,7 +1562,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         if _is_excluded(grok_marketplace_json):
             continue
         catalog_node = GrokMarketplaceConfigNode(path=grok_marketplace_json)
-        marketplace_root = safe_resolve(grok_marketplace_json.parent.parent)
+        marketplace_root = resolve(grok_marketplace_json.parent.parent)
         if marketplace_root is not None:
             index_locations = [
                 (marketplace_root.joinpath(*parts), False) for parts in grok.PLUGIN_INDEX_PATHS
@@ -1392,7 +1590,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
                 # of the marketplace is not this marketplace's display
                 # catalog, and the parity rule would report a file it does
                 # not own.
-                resolved_index = contained_resolve(index_json, marketplace_root)
+                resolved_index = contained_resolve(index_json, marketplace_root, resolve)
                 if resolved_index is None or resolved_index in index_seen:
                     continue
                 if present and not _is_excluded(index_json):
@@ -1405,12 +1603,17 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
     for catalog in context.cursor_marketplace_paths():
         root.children.append(CursorMarketplaceBlock(path=catalog))
 
+    for catalog in context.zcode_marketplace_paths():
+        if not _is_excluded(catalog):
+            root.children.append(ZCodeMarketplaceConfigNode(path=catalog))
+
     # --- Plugins (build first so skills can nest inside them) ---
     cursor_plugin_nodes = {}
     plugin_nodes: dict[Path, PluginNode] = {}
     codex_plugin_nodes: dict[Path, CodexPluginNode] = {}
     openclaw_plugin_nodes: dict[Path, OpenClawPluginNode] = {}
     grok_plugin_nodes: dict[Path, GrokPluginNode] = {}
+    zcode_plugin_nodes: dict[Path, ZCodePluginNode] = {}
     antigravity_plugin_nodes: dict[Path, AntigravityPluginNode] = {}
     pi_package_nodes: dict[Path, PiPackageNode] = {}
     agent_plugin_nodes: dict[Path, AgentPluginNode] = {}
@@ -1435,6 +1638,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         *context.plugins,
         *context.codex_plugins,
         *context.grok_plugins,
+        *context.zcode_plugins,
         *context.openclaw_plugin_roots(),
         *context.cursor_plugin_roots(),
         *context.antigravity_plugins,
@@ -1442,10 +1646,11 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         *context.pi_discovery_roots(),
         *sorted(p for p in context._codex_claim_set() if not context.is_path_excluded(p)),
         *sorted(p for p in context._grok_claim_set() if not context.is_path_excluded(p)),
+        *sorted(p for p in context._zcode_claim_set() if not context.is_path_excluded(p)),
         *sorted(p for p in context._antigravity_claim_set() if not context.is_path_excluded(p)),
         *sorted(p for p in context._agent_plugin_claim_set() if not context.is_path_excluded(p)),
     ):
-        resolved_candidate = safe_resolve(candidate)
+        resolved_candidate = resolve(candidate)
         if resolved_candidate is None:
             # A claim that cannot resolve (symlink loop, unreadable
             # parent) must not abort tree construction for the whole
@@ -1472,16 +1677,16 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         # ``.agents/plugins/<name>/`` would be discarded as generated output
         # in every APM repository with a Codex target.
         if _is_in_compiled_dir(plugin_path) and not (
-            prov.codex or prov.grok or prov.antigravity or prov.openclaw or is_cursor
+            prov.codex or prov.grok or prov.zcode or prov.antigravity or prov.openclaw or is_cursor
         ):
             continue
-        resolved_plugin = safe_resolve(plugin_path)
+        resolved_plugin = resolve(plugin_path)
         if resolved_plugin is None:
             continue
 
         is_openclaw = prov.openclaw or plugin_path in openclaw_plugin_roots
         is_agent_plugin = resolved_plugin in agent_plugin_roots
-        agent_plugin_mcp = safe_resolve(plugin_path / "mcp.json") if is_agent_plugin else None
+        agent_plugin_mcp = resolve(plugin_path / "mcp.json") if is_agent_plugin else None
 
         # Container type: Claude identity keeps PluginNode and its Claude
         # rules. Otherwise Codex wins the neutral hierarchy choice when a
@@ -1495,6 +1700,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         elif resolved_plugin == root.resolved_path and (
             prov.codex
             or prov.grok
+            or prov.zcode
             or prov.antigravity
             or is_openclaw
             or is_agent_plugin
@@ -1511,6 +1717,9 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         elif prov.grok:
             container = GrokPluginNode(path=plugin_path)
             grok_plugin_nodes[resolved_plugin] = container
+        elif prov.zcode:
+            container = ZCodePluginNode(path=plugin_path)
+            zcode_plugin_nodes[resolved_plugin] = container
         elif prov.antigravity:
             container = AntigravityPluginNode(path=plugin_path)
             antigravity_plugin_nodes[resolved_plugin] = container
@@ -1545,16 +1754,16 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
             # in the declared-files loop below, wherever the plugin sits in
             # the tree. (``hooks/hooks.json`` needs nothing either: it
             # attaches under the Codex cluster with containment.)
-            claimed_mcp = {safe_resolve(plugin_path / ".mcp.json")} - {None}
+            claimed_mcp = {resolve(plugin_path / ".mcp.json")} - {None}
             claimed_hooks: Set[Optional[Path]] = set()
             if prov.codex:
-                claimed_hooks = {
-                    safe_resolve(plugin_path / CODEX_DIR_NAME / CODEX_HOOKS_FILENAME)
-                } - {None}
+                claimed_hooks = {resolve(plugin_path / CODEX_DIR_NAME / CODEX_HOOKS_FILENAME)} - {
+                    None
+                }
             for child in root.children:
-                if isinstance(child, McpBlock) and safe_resolve(child.path) in claimed_mcp:
+                if isinstance(child, McpBlock) and resolve(child.path) in claimed_mcp:
                     child.plugin_owner = resolved_plugin
-                elif isinstance(child, HooksBlock) and safe_resolve(child.path) in claimed_hooks:
+                elif isinstance(child, HooksBlock) and resolve(child.path) in claimed_hooks:
                     child.plugin_owner = resolved_plugin
 
         if is_openclaw:
@@ -1563,7 +1772,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
             node.plugin_owner = resolved_plugin
             if not _is_excluded(node.path):
                 container.children.append(node)
-                payload = inline_mcp_servers(plugin_path)
+                payload = inline_mcp_servers(plugin_path, resolve=resolve)
                 if payload is not None:
                     block = OpenClawInlineMcpBlock(
                         path=node.path, inline_data={"mcpServers": payload}
@@ -1571,7 +1780,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
                     block.plugin_owner = resolved_plugin
                     state.attach_prebuilt(node, block)
             package_path = plugin_path / "package.json"
-            if contained_file(plugin_path, "package.json"):
+            if contained_file(plugin_path, "package.json", resolve=resolve):
                 state.add_parser_block(
                     container, package_path, OpenClawPackageConfigNode, owner=resolved_plugin
                 )
@@ -1581,7 +1790,9 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
                 origin,
                 data,
                 {
-                    field: cursor.component_files(plugin_path, data, field, _is_excluded)
+                    field: cursor.component_files(
+                        plugin_path, data, field, _is_excluded, resolve=resolve
+                    )
                     for field in ("rules", "commands", "agents")
                 },
             )
@@ -1591,7 +1802,22 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         # prose here would lint unloaded defaults and assign Claude block types.
         # Mixed packages still retain the other ecosystems' conventional prose.
         if prov.ecosystems - {"cursor"} or not is_cursor:
-            _add_plugin_prose(container, plugin_path, resolved_plugin)
+            # A Pi-only package's declared prompts are Pi prompts, not Claude
+            # commands or agents; ``attach_pi_prompts`` claims them last.
+            pi_prompts: frozenset[Path] = frozenset()
+            if (
+                is_pi
+                and not prov.ecosystems - {"pi"}
+                and not (is_cursor or is_openclaw or is_agent_plugin)
+            ):
+                pi_prompts = frozenset(
+                    resolved
+                    for p in package_resources(
+                        plugin_path, "prompts", context.root_path, context.is_path_excluded
+                    )
+                    if (resolved := resolve(p)) is not None
+                )
+            _add_plugin_prose(container, plugin_path, resolved_plugin, skip=pi_prompts)
         elif _inside_plugin(plugin_path / "README.md", resolved_plugin):
             state.add_block(
                 container, plugin_path / "README.md", ReadmeBlock, owner=resolved_plugin
@@ -1622,11 +1848,13 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
                     ("hooks", CursorPluginHooksBlock),
                     ("mcpServers", CursorPluginMcpBlock),
                 ):
-                    for path in cursor.component_paths(plugin_path, data, field):
+                    for path in cursor.component_paths(plugin_path, data, field, resolve=resolve):
                         if not is_root_or_ancestor_excluded(
                             path, plugin_path, _is_excluded
                         ) and _inside_plugin(path, resolved_plugin):
-                            state.add_parser_block(config, path, cls, owner=resolved_plugin)
+                            block = state.add_parser_block(config, path, cls, owner=resolved_plugin)
+                            if isinstance(block, CursorPluginHooksBlock):
+                                block.declared_in = config.component_sources.get(field)
                     value = data.get(field)
                     values = (
                         inline_documents(value, field)
@@ -1665,6 +1893,9 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
             native_mcp = plugin_path / ".mcp.json"
             if not _shadowed_by_agent_plugin_mcp(native_mcp, agent_plugin_mcp):
                 state.add_block(container, native_mcp, McpBlock, owner=resolved_plugin)
+            for declared_mcp in claude_declared_mcp_files(plugin_path):
+                if not _shadowed_by_agent_plugin_mcp(declared_mcp, agent_plugin_mcp):
+                    state.add_parser_block(container, declared_mcp, McpBlock, owner=resolved_plugin)
         # settings.json is Claude-side configuration with no Codex
         # counterpart: attached only for Claude-style directories, keeping
         # the generic attachment path away from content a hostile
@@ -1685,7 +1916,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         # Codex manifest cluster, for any directory Codex claims (dual
         # directories hang it off their PluginNode).
         if prov.codex:
-            manifest_view = codex_manifest_view(plugin_path)
+            manifest_view = codex_manifest_view(plugin_path, resolve=resolve)
             manifest = manifest_view.path
             # Not gated on the manifest existing: a plugin whose manifest is
             # missing must still reach codex-plugin-json-valid to be
@@ -1872,6 +2103,91 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
                 node.children.append(inline_mcp_block)
             container.children.append(node)
 
+        # ZCode manifest cluster, for any directory ZCode claims (dual
+        # directories hang it off their PluginNode). Not gated on the
+        # manifest existing: a catalog may list a directory without one, and
+        # the node is still where the manifest rule looks.
+        if prov.zcode:
+            manifest = zcode.zcode_manifest_path(plugin_path) or plugin_path.joinpath(
+                zcode.PLUGIN_DIR_NAME, zcode.PLUGIN_MANIFEST
+            )
+            node = ZCodePluginConfigNode(path=manifest)
+            node.plugin_owner = resolved_plugin
+            # Declared ``commands`` and ``agents`` directories load *in
+            # addition to* the conventional pair ``_add_plugin_prose``
+            # attached above. ZCode reads commands recursively, so the
+            # conventional ``commands/`` is walked again for its nested files;
+            # ``add_block`` dedupes the flat ones. Agents are read flat.
+            for field_name, prose_cls, pattern in (
+                ("commands", CommandBlock, "**/*.md"),
+                ("agents", AgentBlock, "*.md"),
+            ):
+                roots = zcode.zcode_declared_paths(plugin_path, field_name, want_dir=True)
+                conventional = plugin_path / field_name
+                if field_name == "commands" and safe_is_dir(conventional):
+                    roots = [conventional, *roots]
+                for declared_dir in roots:
+                    for md in _readable_matches(declared_dir, pattern):
+                        if _inside_plugin(md, resolved_plugin) and safe_is_file(md):
+                            state.add_block(container, md, prose_cls, owner=resolved_plugin)
+            # Object-form ``commands`` names each command's ``source`` file,
+            # which ZCode materializes as a command; it is prose like any
+            # other. Inline ``content`` lives in the manifest JSON and is not
+            # attached.
+            for command_source in zcode.zcode_command_source_files(plugin_path):
+                if _inside_plugin(command_source, resolved_plugin):
+                    state.add_block(container, command_source, CommandBlock, owner=resolved_plugin)
+            # Whichever host already reads the conventional files keeps its
+            # block class: one block per file, so the security rules report
+            # each command once, and a dual-manifest plugin's established
+            # results stand.
+            if prov.claude:
+                hooks_cls, mcp_cls = ClaudeHooksBlock, McpBlock
+            elif prov.codex:
+                hooks_cls, mcp_cls = CodexHooksBlock, McpBlock
+            elif prov.grok:
+                hooks_cls, mcp_cls = GrokPluginHooksBlock, GrokMcpBlock
+            else:
+                hooks_cls, mcp_cls = ZCodePluginHooksBlock, ZCodeMcpBlock
+            conventional_hooks = plugin_path.joinpath(*zcode.CONVENTIONAL_HOOKS)
+            if not _attached_as_hooks(state, conventional_hooks):
+                _add_contained_plugin_block(
+                    node, conventional_hooks, hooks_cls, owner=resolved_plugin
+                )
+            # A declared file or an inline payload is ZCode's whatever else
+            # claims the directory: only the ZCode manifest names it.
+            for declared_hooks in zcode.zcode_declared_hook_files(plugin_path):
+                if not _inside_plugin(declared_hooks, resolved_plugin):
+                    continue
+                if _claim_attached_hooks(state, root, declared_hooks, resolved_plugin):
+                    continue
+                state.add_parser_block(
+                    node, declared_hooks, ZCodePluginHooksBlock, owner=resolved_plugin
+                )
+            for inline_hooks in zcode.zcode_inline_hooks(plugin_path):
+                inline_hooks_block = ZCodeInlineHooksBlock(path=manifest, inline_data=inline_hooks)
+                inline_hooks_block.plugin_owner = resolved_plugin
+                node.children.append(inline_hooks_block)
+            native_mcp = plugin_path / zcode.CONVENTIONAL_MCP
+            if not (
+                _shadowed_by_agent_plugin_mcp(native_mcp, agent_plugin_mcp)
+                or _attached_as_mcp(state, native_mcp)
+            ):
+                _add_contained_plugin_block(node, native_mcp, mcp_cls, owner=resolved_plugin)
+            for declared_mcp in zcode.zcode_declared_mcp_files(plugin_path):
+                if (
+                    not _inside_plugin(declared_mcp, resolved_plugin)
+                    or _shadowed_by_agent_plugin_mcp(declared_mcp, agent_plugin_mcp)
+                    or _attached_as_mcp(state, declared_mcp)
+                ):
+                    continue
+                state.add_parser_block(node, declared_mcp, ZCodeMcpBlock, owner=resolved_plugin)
+            for inline_mcp in zcode.zcode_inline_mcp(plugin_path):
+                inline_mcp_block = ZCodeInlineMcpBlock(path=manifest, inline_data=inline_mcp)
+                inline_mcp_block.plugin_owner = resolved_plugin
+                node.children.append(inline_mcp_block)
+            container.children.append(node)
+
         # Agent Plugins manifest cluster. A forced ``--type agent-plugin``
         # seeds this even when plugin.json is absent, so the validity rule can
         # report the missing entrypoint. The optional mcp.json is attached
@@ -1886,6 +2202,26 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
                 AgentPluginMcpBlock,
                 owner=resolved_plugin,
             )
+            hooks_path = plugin_path / "hooks.json"
+            if (
+                (safe_exists(hooks_path) or safe_is_symlink(hooks_path))
+                and not context.is_path_excluded(hooks_path)
+                and declared_schema(node.path, plugin_path, "plugin", resolve=resolve)
+                == agent_plugin_schema_id(HOOKS_VERSION, "plugin")
+            ):
+                resolved_hooks = contained_resolve(hooks_path, resolved_plugin, resolve)
+                if resolved_hooks is None or not safe_is_file(resolved_hooks):
+                    node.hooks_location_error = (
+                        "hooks.json must resolve to a regular file inside the plugin root"
+                    )
+                else:
+                    # A nested plugin can share this file through a symlink;
+                    # the block attaches once, but each declaring plugin's
+                    # commands are checked against its own root.
+                    node.hooks_file = resolved_hooks
+                    state.add_parser_block(
+                        node, hooks_path, AgentPluginHooksBlock, owner=resolved_plugin
+                    )
             container.children.append(node)
 
         # Antigravity manifest cluster, for any directory Antigravity
@@ -1916,7 +2252,7 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
 
         if container is not root:
             if marketplace_node is not None and resolved_plugin.is_relative_to(
-                (safe_resolve(marketplace_dir) or marketplace_dir)
+                (resolve(marketplace_dir) or marketplace_dir)
             ):
                 marketplace_node.children.append(container)
             else:
@@ -1924,12 +2260,15 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
 
     # --- Skills (nest inside parent plugin when applicable; skip .apm/) ---
     for skill_path in context.skills:
-        if _is_in_apm_source(skill_path):
+        is_snapshot_skill = context.is_mcp_snapshot_skill(skill_path)
+        if not is_snapshot_skill and _is_in_apm_source(skill_path):
             continue
-        native_devin = devin.is_devin_native_skill_dir(skill_path)
+        native_devin = not is_snapshot_skill and devin.is_devin_native_skill_dir(skill_path)
         skill_node = DevinSkillNode(path=skill_path) if native_devin else SkillNode(path=skill_path)
-        block_cls = DevinSkillBlock if native_devin else SkillBlock
-        state.add_block(skill_node, skill_path / "SKILL.md", block_cls)
+        if native_devin:
+            state.add_block(skill_node, skill_path / "SKILL.md", DevinSkillBlock)
+        else:
+            state.add_skill_entrypoint(skill_node)
         # Contained against the owning package: rules both read and
         # rewrite these files, so a symlink here is a read *and* a write
         # outside the checkout.
@@ -1948,13 +2287,14 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         # with is_relative_to() is O(skills x plugins) and dominated tree
         # construction on large marketplaces (3.6k skills x 445 plugins).
         parent_plugin: LintTarget | None = None
-        resolved_skill = safe_resolve(skill_path) or skill_path
+        resolved_skill = resolve(skill_path) or skill_path
         for candidate in (resolved_skill, *resolved_skill.parents):
             node = (
                 cursor_plugin_nodes.get(candidate)
                 or plugin_nodes.get(candidate)
                 or codex_plugin_nodes.get(candidate)
                 or grok_plugin_nodes.get(candidate)
+                or zcode_plugin_nodes.get(candidate)
                 or openclaw_plugin_nodes.get(candidate)
                 or antigravity_plugin_nodes.get(candidate)
                 or pi_package_nodes.get(candidate)
@@ -1974,6 +2314,8 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
             root.children.append(skill_node)
 
     # --- .coderabbit.yaml ---
+    attach_goose_recipes(state, root)
+
     cr_path = context.root_path / ".coderabbit.yaml"
     cr_resolved = state.resolve_repo_path(cr_path)
     if cr_resolved is not None and safe_exists(cr_resolved) and not _is_excluded(cr_path):
@@ -1993,9 +2335,9 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
 
     # --- Promptfoo prompt content blocks ---
     for block in PromptfooPromptBlock.gather_from_tree(root):
-        block_resolved = safe_resolve(block.path) or block.path
+        block_resolved = resolve(block.path) or block.path
         for node in root.find(PromptfooConfigNode):
-            if (safe_resolve(node.path) or node.path) == block_resolved:
+            if (resolve(node.path) or node.path) == block_resolved:
                 node.children.append(block)
                 break
 
@@ -2060,9 +2402,9 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         for parent, path, cls, owner in cursor_prose:
             if cls is not CursorRuleBlock:
                 state.add_block(parent, path, cls, owner=owner)
-                prose_paths.add(safe_resolve(path))
+                prose_paths.add(resolve(path))
                 continue
-            resolved = safe_resolve(path)
+            resolved = resolve(path)
             if resolved is None or resolved in cursor_rule_paths:
                 continue
             role = CursorRuleValidationBlock if resolved in prose_paths else CursorRuleBlock
@@ -2074,6 +2416,26 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
     # Pi prompts can select another host's configured command or skill.
     # Those semantic owners keep the single body and its parser role.
     attach_pi_prompts(state)
+
+    # Generator parser views must not replace native consumers, whose
+    # relative references and decoded content can differ from the source.
+    from .lint_tree_generators import (
+        attach_generator_configs,
+        attach_generator_sources,
+        attach_rulesync_claude_rules,
+    )
+
+    attach_rulesync_claude_rules(state, _readable_matches)
+    # Keep the root consumer's existing structural checks available even
+    # when APM owns its prose, and without independently walking it in a rule.
+    from .claude_tree import attach_claude_rule_files
+
+    claude_dir = (
+        context.root_path if context.root_path.name == ".claude" else context.root_path / ".claude"
+    )
+    attach_claude_rule_files(state, claude_dir / "rules", _readable_matches)
+    attach_generator_sources(state)
+    attach_generator_configs(state)
 
     # --- Extra content paths from config ---
     # User-configured content paths plus globs contributed by detected
@@ -2092,10 +2454,8 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
         for extra in matches:
             if not extra.is_file():
                 continue
-            extra_resolved = safe_resolve(extra)
-            if extra_resolved is not None and any(
-                claimed == extra_resolved for claimed, _ in state.seen_roles
-            ):
+            extra_resolved = resolve(extra)
+            if extra in state.extra_content_paths or extra_resolved in state.extra_content_files:
                 # Already attached under a structured parser role (hooks,
                 # MCP): re-attaching it as prose would make every
                 # content-quality rule lint structured config as text.
@@ -2106,13 +2466,37 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
     # original semantic owner wins when a path is also a skill, command,
     # agent, editor rule, README, or plugin-contributed content block.
     _add_opencode_instructions()
+    # Specific content owners claim first, so a shared prompt already
+    # attached as steering/skill/instructions is never counted twice.
+    for agent in kiro_agents:
+        target = _kiro_prompt_file(agent)
+        if target is not None:
+            state.add_block(root, target, KiroPromptFileBlock)
+
+    # Overrides can also be plugin prose or configured OpenCode instructions.
+    # Let those existing roles attach first so they keep their parser and budget.
+    if codex_overrides:
+        from .codex_instructions_tree import attach_instruction_content
+
+        attach_instruction_content(
+            state,
+            codex_overrides,
+            suppressed=frozenset(
+                path for path in codex_overrides if _is_apm_compiled_github(path.parent)
+            ),
+        )
+
+    if context.codex_instructions is not None:
+        from .codex_instructions_tree import attach_codex_instructions
+
+        attach_codex_instructions(state)
 
     external_roots = context.externally_sourced_roots()
 
     def _path_is_external(path: Path) -> bool:
         if not external_roots:
             return False
-        resolved = safe_resolve(path)
+        resolved = resolve(path)
         return resolved is not None and path_within_roots(resolved, external_roots)
 
     def _tag_and_prune_external(parent: LintTarget, inherited_external: bool = False) -> None:
@@ -2139,6 +2523,9 @@ def build_lint_tree(context: "RepositoryContext") -> LintTarget:
     )
     _tag_and_prune_external(root, root.externally_sourced)
     root.set_parents()
+    from .generator_copies import tag_generator_copies
+
+    tag_generator_copies(context, root)
     nodes = list(root.walk())
     logger.info("Built lint tree: %d nodes", len(nodes))
     return root

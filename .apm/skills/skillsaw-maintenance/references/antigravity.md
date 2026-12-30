@@ -21,8 +21,8 @@ configuration, its plugin manifests, and its customization registries.
   `plugins/<name>/mcp_config.json`.
 - https://antigravity.google/docs/hooks/ — the events and the `matcher` spellings.
 
-The initial loader checks used `agy` 1.1.25; additional checks with 1.1.26 are
-recorded below. Method: an isolated `HOME` (the real `~/.gemini` never read or written),
+The initial loader checks used `agy` 1.1.25; additional checks with 1.1.26 and
+1.3.6 are recorded below. Method: an isolated `HOME` (the real `~/.gemini` never read or written),
 outbound proxies pointed at a dead port, one fixture per case, read back from
 `agy agents`, `agy mcp list`, `agy plugin validate`, `agy plugin install` and the
 `--log-file` diagnostics (`hooks_manager.go:33`, `discovery.go:551`, `plugins.go:117`).
@@ -77,21 +77,25 @@ changing a rule here.
     binary is Go and carries `regexp/syntax` types, which implies RE2.
   - Missing `command` and empty `command` both load.
 - **MCP shape**: root must be `{"mcpServers": {…}}`; a bare server map is silently
-  ignored. A syntax error or non-object root is **exit 1**. Any per-server shape
+  ignored. A syntax error or non-object root is **exit 1**; since 1.6.2 comments,
+  trailing commas and a UTF-8 BOM load. Any per-server shape
   problem drops that server *silently*: non-object server, non-string/non-null `env` values
   or `args` elements, non-string/non-null `command`, `url`, `serverUrl` or `cwd`,
   bad `disabledTools` type, an
-  `authProviderType` other than `"google_credentials"`. `serverUrl` wins over
+  `authProviderType` other than `"google_credentials"`, and (1.3.6) a mistyped
+  `enabledTools`, `timeoutSeconds` (int64) or `tools` entry (`eager` boolean,
+  `background` `"off"`/`"always"`). `serverUrl` wins over
   `command`; `url` + `type` is a third shape; a server with neither loads without
   complaint. `disabled` is the toggle — `enabled` is not a key. Credential-bearing
   fields: `env`, `headers`, `clientId`/`clientSecret`, `oauth.clientId`/`clientSecret`.
   Null `disabledTools` elements are accepted. A mistyped `type` is also tolerated.
-- **Plugin manifest**: `plugins/<n>/plugin.json`, direct children only, parsed by
-  **protojson** with four meaningful fields — `name`, `description`, `disabled`,
-  `logo`. Every other key including `$schema`, `version` and `author` is discarded and
-  the plugin loads. `name` is optional for discovery (it defaults to the directory
+- **Plugin manifest**: `plugins/<n>/plugin.json`, direct children only, parsed
+  as **JSONC** with seven meaningful fields — `name`, `description`, `disabled`,
+  `logo`, `version`, `displayName` (`display_name` is also accepted, alone or
+  beside it) and `skills` (a string, or an array of strings and nulls). Every other key including `$schema`
+  and `author` is discarded and the plugin loads. `name` is optional for discovery (it defaults to the directory
   name) and required by `agy plugin validate` / `install`, which also enforce
-  `[A-Za-z0-9_-]` with no leading dot. A duplicate `name` key is an error. The manifest
+  `[A-Za-z0-9_-]` with no leading dot. The last of several same-named keys wins. The manifest
   schema **is published**, inline under "Full JSON Schema" at
   `https://antigravity.google/docs/cli/plugins/` (read 2026-09-04): `name` required
   with pattern `^[a-zA-Z0-9-_]+$`, `description` optional, `additionalProperties:
@@ -99,7 +103,7 @@ changing a rule here.
   `https://antigravity.google/schemas/v1/plugin.json` — is 404, so nothing can
   dereference it. The published schema is narrower than the loader: `disabled` and
   `logo` load and are absent from it, and `additionalProperties: false` is not enforced
-  at load time, so the rule stays on the measured protojson field set.
+  at load time, so the rule stays on the measured field set.
 - **`agy` claims Agent Plugins manifests.** A `plugin.json` carrying the portable
   `$schema` under `.agents/plugins/` is loaded unchanged, so a directory can belong to
   both ecosystems.
@@ -168,6 +172,52 @@ The following cases were run again with an isolated home and no model turn:
 | Repeated `env`, `headers` or `oauth` objects | `agy mcp disable probe`, then read the isolated config it rewrites | Object members merge. An empty second object preserves earlier members; null clears the map. The probe used ordinary `COLOR` and `X-Color` strings, not credentials. |
 | Repeated `mcpServers` wrapper or server name | Same isolated rewrite; `agy mcp list` | The second object replaces the first, including servers named `env`, `headers` or `oauth`. These are not merged maps. |
 
+### Rechecked with agy 1.3.6 (2026-11-06)
+
+Same method. Plugin cases read `agy agents` for a probe agent inside the plugin
+and the `plugins.go:195` log line; MCP cases read `agy mcp list` beside a clean
+control server.
+
+| Input | Observable | Result |
+| --- | --- | --- |
+| `version: 42`, `displayName: 42`, `display_name: 42`, `version: true` | `agy agents`, `plugins.go` | Plugin absent: `invalid value for string field version: 42` / `string field displayName: 42` (the proto spelling reports the JSON name). |
+| `version: "not-semver"`, `displayName` / `display_name` strings, `version: null` | `agy agents` | Plugin loads. |
+| `displayName` beside `display_name`; repeated `version` | `plugins.go` | `proto: duplicate field`; plugin absent. Repeated `license` still loads. |
+| `Version: 42`, `displayname: 42`; numeric `author`, `keywords`, `homepage`, `icon`, `license`, `repository`, `category`, `tags` | `agy agents` | Plugin loads: exact-match fields, the rest discarded. |
+| `enabledTools: "a"` or `[1]` | `agy mcp list` | Server absent. `["a", null]` and `null` load. |
+| `timeoutSeconds` `"600"`, `1.5`, `600.0`, `6e2`, `true`, `2^63`, `-2^63-1` | `agy mcp list` | Server absent. `-5`, `0`, `2^63-1`, `-2^63`, `null` load. |
+| `tools` `5` or `[]`; `tools.a` `5` | `agy mcp list` | Server absent. `tools: null`, `tools.a: null` and unknown tool-entry keys load. |
+| `tools.a.eager: "yes"`; `background` `"sometimes"`, `"ALWAYS"`, `""`, `1` | `agy mcp list` | Server absent. `EAGER`/`BACKGROUND` key spellings bind case-insensitively. |
+
+### Rechecked with agy 1.5.11 (2026-11-18)
+
+Same isolated `HOME` method (`agy --add-dir ... --log-file ... agents`).
+
+| Input | Observable | Result |
+| --- | --- | --- |
+| UTF-8 BOM before `plugin.json` or `hooks.json` | `agy agents` and debug logs | Both load clean (`hooks.json` loads 1 named hook; BOM + bad type parses past the BOM and reports the type error). `plugins.json` and `mcp_config.json` still reject UTF-8 BOM. |
+| `plugin.json` with `//` line comment, `/* */` block comment, or trailing comma | `agy agents` | Plugin loads clean: `plugin.json` now parses as JSONC (`hooks.json` remains strict JSON and rejects comments/trailing commas). |
+| `plugin.json` root `null`; `[]`; `"hi"` | `agy agents` and debug logs | `null` loads clean; `[]` and `"hi"` fail with `json: cannot unmarshal array/string into Go value of type map[string]jsontext.Value`. |
+| `plugin.json` duplicate known keys (`{"name": 42, "name": "ok"}`, `{"disabled": "no", "disabled": false}`) | `agy agents` | Last value wins per exact key: bad-then-good loads clean, good-then-bad fails. |
+| `plugin.json` with both `displayName` and `display_name` | `agy agents` | Both strings load clean; either key mistyped (`42`) fails independently. |
+| `plugin.json` with lone Unicode surrogate (`\ud800`) or `1e400` in unknown field; `NaN` | `agy agents` | Surrogates and `1e400` load clean; `NaN` fails. Exact-case matching for all 6 fields is unchanged (`Name`, `Version`, `displayname` remain unknown). |
+
+### Rechecked with agy 1.6.3 (2026-12-23)
+
+Same isolated `HOME` method; MCP cases read `agy mcp list` at the global path.
+`agy` embeds its changelog (`strings` on the binary, `# Antigravity CLI Changelog`),
+which lists loader changes by version: read it first.
+
+| Input | Observable | Result |
+| --- | --- | --- |
+| `mcp_config.json` with a comment, a trailing comma, or a UTF-8 BOM | `agy mcp list` | The control server is listed. `NaN`, `[]` and single quotes still exit 1. |
+| `plugin.json` `skills: 5`, `true`, `{}` or `[5]` | `agy agents` | Plugin absent: `cannot unmarshal … into Go value of type []string`. |
+| `skills: "./skills"`, `[]`, `["a", null]`, `null`; `Skills: 5` | `agy agents` | Plugin loads. `agy plugin validate` warns about a listed path that does not exist. |
+| A numeric value for 43 other manifest keys, including `hooks`, `mcpServers`, `agents` and `interface` | `agy agents` | Plugin loads. |
+| Native `hooks.json` event keys given a numeric value, for 15 event names | `hooks_manager.go` | The same six events are typed; `UserPromptSubmit`, `SubagentStop` and the rest are ignored. |
+| Handler, group and hook-level keys with wrong types; comments, trailing commas and a BOM in `hooks.json`; BOM and comments in `agents.json` / `plugins.json` | same logs | Unchanged from 1.5.11. |
+| `$schema` naming Agent Plugins 1.0.0 or 1.1.0 | `agy agents` | Loads. The changelog adds 1.1.0 support, with portable `hooks.json`, in 1.6.1. |
+
 These are loader observations. They do not demonstrate hook dispatch or MCP
 connections. Shared-file scanner tests separately verify that commands and
 prompts remain visible once when several hosts read the same file.
@@ -176,8 +226,9 @@ prompts remain visible once when several hosts read the same file.
 `agy plugin validate` and the loader read `plugin.json` with different parsers, and they
 disagree. Validate uses `encoding/json` — it prints `[ok]` for `{"disabled": ""}` and
 reports `cannot unmarshal number into Go struct field .name of type string` for a
-mistyped name. The loader uses protojson, refuses `{"disabled": ""}` with
-`invalid value for bool field disabled`, and does not load the plugin's agents.
+mistyped name. The loader decodes JSONC into `map[string]jsontext.Value`, refuses
+`{"disabled": ""}` because the value is not a boolean, and does not load the plugin's
+agents.
 
 The loader decides whether the directory is a plugin at all, so it is what the rules
 follow. Check a manifest claim against `agy agents` and the `plugins.go` log lines, not
@@ -200,10 +251,14 @@ the docs:
 - `TOOL_HOOK_EVENTS` / `FLAT_HOOK_EVENTS`, `HOOK_HANDLER_TYPES`, `HOOK_HANDLER_KEYS`,
   `HOOK_GROUP_KEYS`. Probe each by giving the key a deliberately wrong type and reading
   the Go unmarshal error back — it names the struct field and its type.
-- `PLUGIN_MESSAGE_FIELDS`. Probe the same way; a protojson error reads
-  `proto: (line 1:9): invalid value for string field name: 42`.
+- `PLUGIN_MESSAGE_FIELDS`. Probe the same way, reading the loader's error from the
+  `--log-file` output.
+- `PLUGIN_FIELD_ALIASES` (`display_name`, typed independently of `displayName`).
 - `MCP_STRING_FIELDS` (`command`, `url`, `serverUrl`, `cwd`); unlike these,
   a mistyped `type` is tolerated.
+- `MCP_SERVER_FIELDS`, `MCP_TOOL_FIELDS`, `MCP_TOOL_BACKGROUND_MODES` and the
+  `timeoutSeconds` int64 bounds. The public MCP docs' "MCP configuration
+  properties" list is the place new fields appear first.
 - `MCP_CREDENTIAL_MAPS` and `MCP_CREDENTIAL_KEY_ALIASES`. The alias table exists only
   so the shared credential-*name* detector sees `clientSecret` as `client_secret`.
 - The one accepted `authProviderType` value, in

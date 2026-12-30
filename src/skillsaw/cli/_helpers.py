@@ -8,6 +8,7 @@ import warnings
 from pathlib import Path
 
 from ..context import RepositoryContext, RepositoryType, merge_plugin_dirs
+from skillsaw.diagnostics import terminal_safe
 from skillsaw.paths import safe_resolve
 
 # ---------------------------------------------------------------------------
@@ -20,7 +21,8 @@ class _RuleProgress:
 
     Inactive unless stderr is a terminal, so JSON/SARIF stdout, shell
     pipelines, and CI logs are never polluted.  Verbose mode also disables
-    it — info-level log lines share stderr and would interleave.
+    it — info-level log lines share stderr and would interleave — and so
+    does quiet mode.
     """
 
     def __init__(self, args) -> None:
@@ -28,6 +30,7 @@ class _RuleProgress:
             sys.stderr.isatty()
             and not getattr(args, "no_progress", False)
             and not getattr(args, "verbose", False)
+            and not getattr(args, "quiet", False)
         )
 
     def __call__(self, index: int, total: int, rule_id: str) -> None:
@@ -286,7 +289,7 @@ def install_warning_display() -> None:
             c = _ansi_colors(color_enabled(out))
             print(
                 f"{c['yellow']}⚠ Loading custom rule file:{c['reset']} "
-                f"{c['bold']}{message.path}{c['reset']} "
+                f"{c['bold']}{terminal_safe(message.path)}{c['reset']} "
                 f"{c['dim']}(use --no-custom-rules to skip){c['reset']}",
                 file=out,
             )
@@ -299,3 +302,14 @@ def install_warning_display() -> None:
     # look like the exact Skillsaw handler whose marker it copied.
     setattr(_showwarning, "_skillsaw_warning_display", _showwarning)
     warnings.showwarning = _showwarning
+
+
+def warn_removed_skip_rules(skip_rule_ids) -> None:
+    """Warn for retired skips absent from the loaded rules in every input path."""
+    from ..linter import REMOVED_RULES, removed_rule_note
+
+    for rule_id in sorted(set(skip_rule_ids or ()) & REMOVED_RULES.keys()):
+        print(
+            f"Warning: --skip-rule {rule_id} has no effect. {removed_rule_note(rule_id)}.",
+            file=sys.stderr,
+        )

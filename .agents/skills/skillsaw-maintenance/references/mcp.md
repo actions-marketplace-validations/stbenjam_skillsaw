@@ -15,6 +15,9 @@ see also `references/claude.md`.
 - Registry repo and documentation: https://github.com/modelcontextprotocol/registry.
 - Versioned Registry schemas: https://static.modelcontextprotocol.io/schemas/,
   sourced from https://github.com/modelcontextprotocol/static/tree/main/schemas.
+- Skills extension (SEP-2640, `io.modelcontextprotocol/skills`):
+  https://github.com/modelcontextprotocol/ext-skills — check the current
+  `skills.mdx` under `specification/` (currently `specification/beta/skills.mdx`).
 
 ## What to check
 - Transport types and their names (skillsaw validates against
@@ -30,6 +33,14 @@ see also `references/claude.md`.
   predecessor: required fields, formats, package and transport enums, URL shapes,
   identifier constraints, JSON Schema dialect, local versus remote `$ref` targets,
   and other semantics enforced outside JSON Schema.
+- Changes to what `--mcp-server` (on `lint`, `tree` and `pull`) relies on to fetch served skills.
+  In the Skills extension: `skill://` URI rules, the `Skill` entry shape
+  (`frontmatter`, `resources`, `"dynamic"`), digests, the per-skill limits and
+  `resources/directory/read` (constants in `src/skillsaw/formats/mcp_skills.py`,
+  checks in `src/skillsaw/mcp_skills_pull.py`). In the base protocol: the
+  `server/discover` probe, the `initialize` fallback, modern error codes and the
+  Streamable HTTP request headers (`src/skillsaw/mcp_client.py`). Served skills
+  are plain Agent Skills, so no rule maps to the extension itself.
 
 ## skillsaw rules that map
 Package `src/skillsaw/rules/builtin/mcp/`:
@@ -65,3 +76,16 @@ Package `src/skillsaw/rules/builtin/mcp_registry/`:
   semantics by the parsed schema version rather than changing behavior globally, and
   add fixtures proving both the new behavior and retained behavior for every older
   supported version.
+- `mcp_registry/server_json_valid.py` hand-copies the registry's repository URL
+  validators (`_REPOSITORY_URLS`) from `internal/validators/utils.go` in
+  `modelcontextprotocol/registry`. Those run on every publish regardless of schema
+  version, so apply changes to all versions. Verified against registry v1.8.8:
+  GitHub takes exactly `owner/repo`; GitLab takes nested groups (v1.8.5, PR #1361)
+  but rejects any `/-/` segment.
+- `server_json_valid.py` also mirrors two publish checks that ignore the schema version,
+  verified against registry v1.8.41: `ValidateSubmission` requires a package, a remote
+  or an HTTPS website URL, and `isDisallowedRemoteHost` (`internal/validators/remote_url.go`)
+  refuses non-public remote hosts. `allow-private-remotes` mirrors the Registry's
+  `AllowPrivateRemoteURLs`. Deliberately omitted: its wildcard-DNS domains
+  (`nip.io` and similar), IPv6 transition prefixes, the GKE service range, size limits, the 16-check package cap,
+  and `.`/`..` package identifiers.

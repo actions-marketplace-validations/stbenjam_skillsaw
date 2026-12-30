@@ -15,7 +15,16 @@ Claude Code hooks.json must be valid JSON with proper hook configuration structu
 | **Category** | [Hooks](hooks.md) |
 
 Claude Code model-change hooks `PreModelSwitch` and `PostModelSwitch` are
-recognized alongside the existing events (available since Claude Code 2.1.251).
+recognized alongside the existing events (available since Claude Code 2.1.251),
+as are `Interrupt` and `PreSkillShellCommand`.
+
+The `onFailure` field on `command`, `http`, and `mcp_tool` handlers must be
+`"continue"` or `"block"` (available since Claude Code 2.1.295, and on
+`mcp_tool` since 2.1.328). Any other value is an error on `command` and `http`,
+because Claude Code rejects the hook. On `mcp_tool` it is a warning: Claude
+Code loads the hook and ignores the value, so a gate meant to block fails open.
+On `prompt` and `agent` handlers the field itself is ignored, which is also a
+warning.
 
 ## Why
 
@@ -27,6 +36,17 @@ file counts as invalid JSON: Claude Code's parser rejects the whole file.
 A legal numeric literal such as `1e400` in ignored extension metadata is
 accepted, as are quoted strings containing the words `NaN` or `Infinity`.
 
+A plugin can declare one hook module in `hooks/hooks.json`, either alone
+or alongside `hooks`. For example, `{"modules": ["./register.js"]}` loads
+a module from the hooks directory. An empty `modules` array is valid only
+when the file also declares `hooks`. This rule checks the declaration.
+Use `claude plugin validate` to check the referenced module.
+
+A `matcher` must be a string. Claude Code ignores an entry whose `matcher`
+is an array, object, number or `null`, so none of its hooks run. Write
+alternatives as one regular expression (`"Edit|Write"`), or omit `matcher`
+to match everything.
+
 The event names, the handler types (`command`, `http`, `mcp_tool`,
 `prompt`, `agent`) and the per-handler fields checked here are Claude
 Code's. Codex, Muse Code and Grok Build read the same nested shape with
@@ -34,6 +54,7 @@ vocabularies of their own, and Cursor reads a flat per-event list of
 `command` and `prompt` entries; each host's files are validated by its own
 rule — [`codex-hooks-valid`](codex-hooks-valid.md),
 [`muse-hooks-valid`](muse-hooks-valid.md),
+[`copilot-hooks-valid`](copilot-hooks-valid.md),
 [`grok-hooks-valid`](grok-hooks-valid.md) and
 [`cursor-hooks-valid`](cursor-hooks-valid.md).
 

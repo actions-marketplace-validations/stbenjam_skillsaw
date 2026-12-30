@@ -16,9 +16,16 @@ Pi package and project resource declarations must have valid types
 ## Why
 
 Pi reads resource declarations from `package.json#pi` and project
-`.pi/settings.json`. A string where an array belongs silently drops resources
-in the current package loader. This rule identifies the field and expected type
-before the package is installed.
+`.pi/settings.json`, and handles a malformed field differently in each file.
+
+- **`.pi/settings.json`** is not sanitized. A number or object where an array
+  belongs, or a non-string entry, stops Pi at startup with a `TypeError`. A
+  string is iterated character by character, so `"skills": "./x"` makes Pi scan
+  the filesystem root.
+- **`package.json#pi`** fields that are not arrays of strings are ignored, so
+  that resource type silently loads nothing.
+
+This rule names the field and the expected type before Pi runs.
 
 ## Checks
 
@@ -27,10 +34,19 @@ before the package is installed.
 - `extensions`, `skills`, `prompts`, and `themes` must be arrays of strings.
 - Project `packages` must contain source strings or objects with a nonempty
   `source`, optional resource filter arrays, and an optional boolean `autoload`.
+- `null` is accepted where Pi reads it as absent: top-level settings resource
+  fields and `packages`, a package entry's `autoload`, and `pi` resource fields.
+  A `null` package filter still warns, because Pi drops that package.
+- Pi only tests `autoload === false`, so a non-boolean `autoload` warns: Pi
+  loads that package as if autoload were on.
+- `pi.changelogPath` must be a string or `null`. Pi 1.5.0 ignores any other
+  value and reads `CHANGELOG.md` from the package root; `null` is accepted
+  because it behaves exactly like an absent key.
 
-Unknown npm fields, Pi gallery metadata, and unrelated settings are accepted.
+Unknown npm fields, Pi gallery metadata, and unrelated settings are accepted;
+enable `pi-settings-schema` to check other settings against Pi's schema.
 Empty resource lists are valid. Findings are consolidated by file and default to
-warning: current Pi ignores malformed manifest fields instead of failing startup.
+warning, because the same checks cover `package.json#pi` fields that Pi ignores.
 
 Legacy project settings such as `"skills": {"customDirectories": ["../skills"]}`
 are normalized before validation and discovery, as in Pi's settings loader.
@@ -54,7 +70,9 @@ Use arrays for resource paths:
 {"pi": {"skills": ["./skills"], "prompts": ["./prompts"]}}
 ```
 
-A string such as `"skills": "./skills"` is invalid and drops that resource type.
+A string such as `"skills": "./skills"` is invalid. In a package manifest it
+drops that resource type; in `.pi/settings.json` Pi reads each character as
+a path and scans from the filesystem root.
 
 ## Discovery and boundaries
 
@@ -87,7 +105,8 @@ only when the directory also declares Claude ownership.
 
 Extensions are represented as entrypoint nodes. Themes
 are configuration nodes, not prose; theme colors and runtime extension behavior
-are outside this rule. No core Pi MCP schema is assumed.
+are outside this rule. First-party `.pi/mcp.json` servers receive shared
+MCP security checks and the opt-in [pi-mcp-valid](pi-mcp-valid.md) rule.
 
 ## Upstream reference
 

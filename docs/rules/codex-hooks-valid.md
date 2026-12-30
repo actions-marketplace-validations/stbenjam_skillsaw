@@ -41,12 +41,12 @@ matcher-group `hooks` field defaults to an empty handler list. Both are
 accepted, unlike explicit null or a value of the wrong type. Empty event
 arrays do not count as a second active source for the both-files advisory.
 
-In JSON, `matcher: null` means unset. Command handlers also accept null for
-`commandWindows` (or `command_windows`), `statusMessage`, `timeout`, and
-`additionalContextLimit`; MCP tool handlers accept it for `statusMessage`
-and `timeout`. These are optional fields in Codex's released configuration
-deserializer. A default does not imply nullability: command `async` must
-still be a boolean, and MCP `input` must still be an object. Null does not
+In JSON, `matcher: null` means unset. Both handler types also accept null for
+`statusMessage`, `timeout`, `additionalContextLimit`, and `onFailure`, and
+command handlers for `commandWindows` (or `command_windows`). These are
+optional fields in Codex's released configuration deserializer. A default does
+not imply nullability: command `async` and `includeWorkspaceRoots` must still
+be booleans, and MCP `input` must still be an object. Null does not
 make a field valid on another handler type or resolve a Windows alias
 conflict. MCP `input` also cannot contain null inside an object or array:
 Codex converts these arguments to TOML for trust hashing and refuses values
@@ -94,7 +94,7 @@ rules:
 
 Codex adopted Claude Code's nested shape —
 `{hooks: {Event: [{matcher?, hooks: [{type, ...}]}]}}` — and kept its own
-vocabulary. It dispatches twelve lifecycle events, runs `command` and
+vocabulary. It dispatches fourteen lifecycle events, runs `command` and
 `mcp_tool` handlers, and parses `prompt` and `agent` handlers without ever
 running them. A file copied from a Claude plugin therefore loads without
 complaint and does less than it says, with nothing on the console to
@@ -141,13 +141,16 @@ the measured refusals cost the whole CLI rather than the file.
   missing or non-object `hooks` key, or a non-finite number (`NaN`,
   `Infinity`, `-Infinity`) anywhere in a JSON document. TOML spells `nan` and
   `inf` natively, so those reach the field checks instead.
+- *Unknown event name*. If your Codex version does not recognize the event,
+  it loads the rest of the file but never runs these handlers. If your version
+  supports an event that skillsaw does not recognize, add it to `extra-events`.
 - *The entry or handler is unusable*: an event whose value is not an array, a
   malformed matcher group, a handler with no `type` or an unrecognized one,
   or a handler missing a required field (`command` for command handlers,
   `server` and `tool` for MCP tool handlers).
 - *A field is the wrong type*: a non-string `command`, a `statusMessage` that
-  is neither a string nor null, or a `timeout` that is neither a number nor
-  null. In a `config.toml`, `timeout` and `additionalContextLimit` must also
+  is neither a string nor null, a `timeout` that is neither a number nor
+  null, or an `onFailure` other than `continue`, `block`, or null. In a `config.toml`, `timeout` and `additionalContextLimit` must also
   be non-negative whole numbers. Both files deserialize them as unsigned
   integers; the JSON path keeps the looser check deliberately, so an upgrade
   does not surface a
@@ -155,8 +158,10 @@ the measured refusals cost the whole CLI rather than the file.
 - *One field written twice*: a handler carrying both `commandWindows` and
   `command_windows`. They are one field, and Codex refuses the document over
   the duplicate.
-- *The combination is not supported*: an `mcp_tool` handler on `SessionEnd`.
-  Codex warns and skips this one entry rather than refusing the file.
+- *The combination is not supported*: an `mcp_tool` handler on `SessionEnd`,
+  or `onFailure: block` on an `async` command handler or on `SessionEnd`,
+  `PreModelRequest`, or `PostModelRequest`, which cannot block. Codex warns and
+  skips this one entry rather than refusing the file.
 
 **Warnings** — the file loads and something in it does not fire. Codex says
 nothing at all about an unknown name — of an event, a handler field or an
@@ -164,7 +169,6 @@ event-group key — under any flag: `--strict-config` never descends into
 `[hooks]`. It does name the file for a `prompt` or `agent` handler and for an
 `mcp_tool` handler on `SessionEnd`.
 
-- An event name Codex does not dispatch. The rest of the file still loads.
 - A key no handler type takes — a misspelled `commandWindows`, for instance,
   which is dropped on every platform — or a key beside `matcher` and `hooks`
   on an event group.
@@ -278,12 +282,12 @@ matcher = "Bash"
 
 ## How to fix
 
-- Use one of the twelve event names Codex dispatches.
+- Use one of the fourteen event names Codex dispatches.
 - Rewrite `prompt` and `agent` handlers as `command` or `mcp_tool` handlers.
 - Give every command handler a `command`, and every MCP tool handler both
   `server` and `tool`. Keep handler-specific fields with their type:
-  `commandWindows`, `additionalContextLimit` and `async` belong to command
-  handlers, `input` to MCP tools. Spell them exactly — an unrecognized
+  `commandWindows` and `async` belong to command handlers, `input` to MCP
+  tools. Spell them exactly — an unrecognized
   handler key, and an unrecognized key on an event group, are both dropped
   without a word.
 - In `config.toml`, write each event as an array of tables

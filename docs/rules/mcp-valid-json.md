@@ -34,6 +34,10 @@ The server map has two spellings, and each host reads exactly one:
 | `.github/agents/**/*.md` (cloud or shared) | `mcp-servers` | Yes, in YAML frontmatter |
 | `mcp_config.json` (Google Antigravity) | `mcpServers` | Yes |
 
+VS Code accepts comments and trailing commas in `.vscode/mcp.json`. The
+linter checks the servers in these files and still reports duplicate keys
+and non-finite numbers.
+
 A file using the other host's key is reported as such — the servers are
 present but will not load. VS Code's documented siblings `inputs` and
 `sandbox` are not servers and are left alone. OpenCode accepts both of its
@@ -80,13 +84,15 @@ or a clearly recognizable placeholder instead.
 {"mcpServers": {"my-server": {"type": "gopher", "command": "x"}}}
 ```
 
-An empty `command` is a narrower case: the key is present, so the
-presence-only check passes it in a Claude-family file. The editor files
-(`.cursor/mcp.json`, `.vscode/mcp.json`), Codex-only plugins, and every
-Grok plugin surface require the value to name something spawnable: a
-non-empty `command` string or `url`. Grok's surfaces are its manifest's
-`mcpServers` path and inline map, which only Grok reads whatever else
-claims the directory, and a Grok-only plugin's conventional `.mcp.json`.
+A present but unusable `command` is also reported: `"command": ""` or
+`"command": []` names nothing a host can spawn, and Claude Code's plugin
+loader drops the server without an error. An empty `url` is reported only
+where the host requires one: the editor files (`.cursor/mcp.json`,
+`.vscode/mcp.json`), Codex-only plugins and Grok plugins. In a
+Claude-family file, `"url": ""` passes `claude plugin validate` and is a
+common placeholder for a connector the user configures. Google Antigravity
+loads a server with no connection field, so its `mcp_config.json` is
+exempt.
 
 **Good:**
 

@@ -15,8 +15,9 @@ hedge (see Sync notes).
   the rendered HTML page summarizes poorly and has produced invented constraints
   (an `ON_FIRST_USE` value that appears nowhere in either source).
 - Field-level spec: `codex-rs/skills/src/assets/samples/plugin-creator/references/plugin-json-spec.md`
-  in https://github.com/openai/codex. Shipped inside the `plugin-creator` skill rather
-  than on the docs site, so it is easy to miss — and it is stricter than the prose spec:
+  in https://github.com/openai/codex at `rust-v0.154.0`. The `plugin-creator` sample
+  (this spec and `scripts/validate_plugin.py`) is gone from `rust-v0.159.0` onward, so
+  read it at that pinned tag; it is stricter than the prose spec:
   it enumerates `policy.authentication` as `ON_INSTALL` / `ON_USE`, documents `logoDark`,
   and requires strict semver for `version`. Check it on every sync; the two can drift
   apart from each other. Read the field guide and validator at the supported release
@@ -27,10 +28,12 @@ hedge (see Sync notes).
   https://github.com/openai/codex, again inside bundled skills rather than on the docs
   site: `codex-rs/skills/src/assets/samples/skill-creator/references/openai_yaml.md`
   gives the field-by-field descriptions, and
-  `codex-rs/skills/src/assets/samples/plugin-creator/scripts/validate_plugin.py` is the
-  executable validator — the actual origin of constraints the prose never states, such
-  as the `#RRGGBB` brand-color format (`HEX_COLOR_RE` at `validate_plugin.py:25`,
-  applied at `:522-527`). Check all three; each documents things the others omit.
+  `codex-rs/skills/src/assets/samples/plugin-creator/scripts/validate_plugin.py` at
+  `rust-v0.154.0` (removed in later releases) is the bundled validator, stricter than
+  the loader. The released loader states the `#RRGGBB` brand-color format:
+  `resolve_color_str` in `codex-rs/skills/src/interface.rs` at `rust-v0.167.0` drops a
+  `brand_color` that is not `#` plus six hex digits, with a warning. Check all three;
+  each documents things the others omit.
 - Reference corpus: https://github.com/openai/plugins — the official catalog (roughly
   180 plugins across `marketplace.json` and `api_marketplace.json`; the count moves).
   Use it to detect regressions, then assess findings against the applicable spec.
@@ -55,10 +58,12 @@ hedge (see Sync notes).
   either overlay; its identity, `skills`, and `mcpServers` do not override or add
   portable components. Confirmed against Codex 0.154.0's
   [`agent_plugin_manifest.rs`](https://github.com/openai/codex/blob/6b9826e3aa83b1a5947db50f4332cb9c65f1b340/codex-rs/core-plugins/src/agent_plugin_manifest.rs).
+  The overlay also supplies `onboardingSkill` since the
+  [Codex 0.162.1 manifest resolver](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core-plugins/src/manifest.rs).
   `formats/codex_manifest.py` owns the selection used by discovery, rules and docs.
-  Its `CODEX_PORTABLE_SCHEMA_VERSIONS` is `1.0.0` for Codex 0.154.0, from
+  Its `CODEX_PORTABLE_SCHEMA_VERSIONS` is `1.0.0` for Codex 0.180.0, from
   `codex-rs/utils/plugins/src/plugin_namespace.rs`; the bundled Agent Plugins
-  `1.1.0` draft is not yet a portable format that this Codex release loads.
+  `1.1.0` schema is not yet a portable format that this Codex release loads.
   The lint tree represents the selected overlay at its actual source path.
   Local catalog sources can name portable packages outside `plugins/*` and must
   activate the Agent Plugins rules too. A portable manifest alone does not claim
@@ -83,25 +88,35 @@ hedge (see Sync notes).
 - **`agents/openai.yaml`**: the `interface`, `policy`, and `dependencies` schema for
   skill metadata (and the observed plugin-root form). Re-check `_INTERFACE_STRINGS`,
   the `dependencies.tools` entry keys, and `_BRAND_COLOR` against `openai_yaml.md`
-  and `validate_plugin.py` — see the Sync notes.
+  and `interface.rs` — see the Sync notes.
 - **Hooks**: where Codex loads them from — `~/.codex/hooks.json`, inline `[hooks]`
   tables in `~/.codex/config.toml`, `<repo>/.codex/hooks.json`, `<repo>/.codex/config.toml`,
   and a plugin's `hooks/hooks.json` (or a manifest `hooks` entry: a `./`-prefixed path,
-  an array of such paths, an inline hooks object, or an array of inline objects). The 12
-  events: `SessionStart`, `SessionEnd`, `SubagentStart`, `SubagentStop`, `PreToolUse`,
-  `PermissionRequest`, `PostToolUse`, `PreCompact`, `PostCompact`, `UserPromptSubmit`,
-  `Stop`, `Interrupt`. `command` and `mcp_tool` handlers run; `prompt` and `agent` are
+  an array of such paths, an inline hooks object, or an array of inline objects). The 14
+  events, verified against `codex-rs/protocol/src/hooks.rs` at `rust-v0.167.0`:
+  `SessionStart`, `SessionEnd`, `SubagentStart`, `SubagentStop`, `PreModelRequest`,
+  `PostModelRequest`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `PreCompact`,
+  `PostCompact`, `UserPromptSubmit`, `Stop`, `Interrupt`. `PreModelRequest` and
+  `PostModelRequest` (added in `rust-v0.164.0`) ignore `matcher`. `command` and `mcp_tool` handlers run; `prompt` and `agent` are
   parsed and skipped.
 - **Hook handler fields**: `command` handlers require `command` and take
   `commandWindows`, `timeout` (seconds, default `600`), `statusMessage`,
   `additionalContextLimit` and `async`; `mcp_tool` handlers require `server` and `tool`
-  and take `input`, `timeout` and `statusMessage`. `async` is command-only.
+  and take `input`, `timeout`, `statusMessage` and `additionalContextLimit`. Both take
+  `onFailure` (`continue` or `block`) and `includeWorkspaceRoots`. The last three were
+  read from `HookHandlerConfig` in `codex-rs/protocol/src/hooks.rs` at `rust-v0.180.0`;
+  the hooks docs page did not yet list them for MCP handlers on 2026-12-23. `async` is
+  command-only. `append_matcher_groups` in `codex-rs/hooks/src/engine/discovery.rs`
+  skips an `onFailure: block` handler that is `async` or on `SessionEnd`,
+  `PreModelRequest` or `PostModelRequest`. An MCP `additionalContextLimit` of 0 or above
+  10,000 is clamped with a startup warning, which skillsaw leaves to Codex.
   `SessionEnd` and `Interrupt` default to a
   1-second timeout and cap configured timeouts at 3 seconds; `SessionEnd` rejects
   `mcp_tool` handlers. `matcher` is honored on `PermissionRequest`, `PostToolUse`,
   `PreToolUse`, `PreCompact`/`PostCompact` (compaction trigger), `SessionStart`,
-  `SubagentStart`/`SubagentStop`, and `SessionEnd`; `UserPromptSubmit`, `Stop`, and
-  `Interrupt` ignore any configured `matcher`.
+  `SubagentStart`/`SubagentStop`, and `SessionEnd`; `UserPromptSubmit`, `Stop`,
+  `Interrupt`, `PreModelRequest`, and `PostModelRequest` ignore any configured
+  `matcher`.
 - **Hook failure scopes** — measured against codex-cli 0.153.0 (canary hooks in a
   trusted project, offline). Three scopes, and they are what `codex-hooks-valid`'s
   severities and messages encode:
@@ -134,8 +149,8 @@ hedge (see Sync notes).
   and a `hooks.json` is dropped with the same message. Only on a handler type
   that owns the field — an `mcp_tool` handler carrying both spellings loads,
   because neither is a field of that variant.
-  Also confirmed against the binary in the same pass: the 12 event names as the
-  complete enum, the four handler types, the required fields per type, the
+  Also confirmed against the binary in the same pass: the 12 event names as
+  0.153.0's complete enum (two were added in `rust-v0.164.0`), the four handler types, the required fields per type, the
   `mcp_tool`-on-`SessionEnd` rejection, and the 3s `SessionEnd` clamp. Not
   measured, carried from the docs: the 1s default timeout, and the `matcher`
   semantics of the events that need a model turn.
@@ -160,13 +175,24 @@ hedge (see Sync notes).
     loads as stdio, `url = ""` as streamable HTTP, and `command = ["npx"]` refuses
     the whole file (`invalid type: sequence, expected a string`) rather than
     reading the table some other way.
-  - **No server field vocabulary is kept**, deliberately. An unknown server key
+  - **No general server field vocabulary is kept**, deliberately. An unknown server key
     loads silently, so watching a table load proves nothing about whether its
     keys are real; only `--strict-config` names one (`unknown configuration field
     \`mcp_servers.<name>.enviroment\``), and it does so for every malformed
     server table, which is why skillsaw adds no shape rule here. The tables reach
     `mcp-prohibited` and `mcp-valid-json`'s dialect-neutral checks through the MCP
     role on `CodexConfigBlock`, and nothing restates the refusals.
+    One targeted exception, added for the ignored-field report in issue #632:
+    `codex-mcp-headers` warns on `headers` in a server table with a string `url`
+    and no `command`. Codex CLI 0.159.3's offline `mcp get --json` drops that
+    field and retains the canonical `http_headers` map. Its
+    [released parser](https://github.com/openai/codex/blob/rust-v0.159.3/codex-rs/config/src/mcp_types.rs)
+    has no `headers` alias, and its
+    [unknown-field regression](https://github.com/openai/codex/blob/rust-v0.159.3/codex-rs/config/src/mcp_types_tests.rs#L620)
+    pins silent acceptance. The warning suggests `http_headers` for literal
+    values or `env_http_headers` for environment-variable names, without an
+    autofix that would activate the ignored headers. This exception does not
+    add a field allowlist, transport validation, or a general shape rule.
   - `env` is the one server field that holds literal values, so it is the one in
     `credential_maps` beside `http_headers`. `env_vars` is a *sequence* under
     `--strict-config` (`invalid type: map, expected a sequence`) whose entries
@@ -215,6 +241,8 @@ hedge (see Sync notes).
   deferral is unconditional, so the JSON shape walk stands down and
   `codex-hooks-valid` owns the one parse-error finding for the file. No Codex MCP
   shape rule exists by design — see the measured note above.
+  The narrow ignored-field warning lives in `codex/mcp_headers.py` and reads
+  `CodexConfigBlock`; JSON plugin MCP declarations keep their existing dialects.
 
 ## Sync notes
 Hand-copied value sets that drift — re-check each against upstream:
@@ -241,15 +269,16 @@ Hand-copied value sets that drift — re-check each against upstream:
   a real file inside the plugin. Watch for fields being added to that list.
 - `_INTERFACE_STRINGS` in `codex/openai_metadata.py` = `display_name`,
   `short_description`, `icon_small`, `icon_large`, `brand_color`, `default_prompt`.
-  Must match `openai_yaml.md`'s field list and `validate_plugin.py`'s interface
-  allow-list — both change without a schema publication.
+  Must match `openai_yaml.md`'s field list and the `rust-v0.154.0` `validate_plugin.py`
+  interface allow-list — both change without a schema publication.
 - `dependencies.tools` entry keys in `codex/openai_metadata.py` = `type`, `value`,
   `description`, `transport`, `url` (each checked as a string). Hand-copied from
   `openai_yaml.md`.
 - `_BRAND_COLOR` in `codex/openai_metadata.py`: `#RRGGBB`, six hex digits, no
-  shorthand, no CSS keywords. Transcribed from `validate_plugin.py:25`
-  (`HEX_COLOR_RE`), applied at `:522-527` — the validator publishes no schema, so
-  this regex is the only statement of the rule and can drift silently.
+  shorthand, no CSS keywords. Matches `resolve_color_str` in
+  `codex-rs/skills/src/interface.rs` at `rust-v0.167.0`, which ignores any other value
+  with a warning; `rust-v0.154.0`'s `validate_plugin.py` (`HEX_COLOR_RE`, line 30)
+  agreed. No schema publishes the rule, so it can drift silently.
 - The `CODEX_HOOK_*` constants in `formats/codex.py` (events, handler types,
   required/optional per-handler fields, which events honor `matcher`, which reject
   `mcp_tool`, and the `SessionEnd`/`Interrupt` short-timeout events), read by
@@ -314,7 +343,7 @@ upstream requires and why skillsaw does not enforce it.
 - `default_prompt` is not required to mention `$skill-name`, though `openai_yaml.md`
   asks for it. A phrasing convention for the picker UI, not a correctness rule.
 - The plugin-root `agents/openai.yaml` form appears in the official catalog but in no
-  spec — `validate_plugin.py:454` reads only the skill-root path. skillsaw supports it
+  spec — `rust-v0.154.0`'s `validate_plugin.py:476` reads only the skill-root path. skillsaw supports it
   as observed catalog compatibility; do not tighten it to skill-root semantics without
   upstream documenting it.
 

@@ -19,6 +19,18 @@ a single topic. When a section runs past ~500 tokens, instructions
 near its end compete with instructions near its start for the model's
 attention — and the ones in the middle lose.
 
+## What counts
+
+The estimate covers a section's prose and lists. Code blocks and
+markdown tables don't count. A table is already structured
+for lookup (a rule catalogue, a flag reference), so splitting it under
+more headings would make it harder to use. A section with long prose
+beside a table still reports the prose estimate.
+
+[`context-budget`](context-budget.md) includes tables in categories
+with a configured limit. Set `limits.skill-ref` on that rule to budget
+skill reference files.
+
 ## Examples
 
 **Bad:**
@@ -88,7 +100,7 @@ comprehension. The threshold is configurable via the `max-tokens` parameter.
   Middle](https://arxiv.org/abs/2307.03172) — Attention degrades within long
   contiguous blocks
 - Chroma, [Context
-  Rot](https://research.trychroma.com/context-rot) — Attention dilution is
+  Rot](https://www.trychroma.com/research/context-rot) — Attention dilution is
   quadratic in token count
 - [Pinecone: Chunking Strategies for LLM
   Applications](https://www.pinecone.io/learn/chunking-strategies/) — 512 tokens

@@ -11,19 +11,26 @@ copy, `.claude/settings*.json`, **skill/agent frontmatter** (`hooks:` key),
 `<repo>/.codex/hooks.json` and any package's `.codex/hooks.json`, the
 `[hooks]` tables of a `.codex/config.toml`,
 `.muse/hooks.json`, Grok Build's `.grok/hooks/*.json`, Cursor's
-`.cursor/hooks.json`, and Google Antigravity's `hooks.json` in a
+`.cursor/hooks.json`, GitHub Copilot's `.github/hooks/*.json`, Google Antigravity's `hooks.json` in a
 customization root (`.agents/`, `.agent/`, `_agents/`, `_agent/`) or in one
-of its plugins.
+of its plugins, and an Agent Plugins 1.1.0 package's root `hooks.json`.
 
 Not every hook spawns a process. Claude Code also dispatches `http`,
 `mcp_tool`, `prompt` and `agent` handlers, and Codex dispatches `mcp_tool`
 ones; each fires on the same lifecycle events and each is inventoried here.
-A handler is inventoried whichever host's file it sits in — an `http`
-handler in `.muse/hooks.json` is reported even though Muse runs only
-`command` handlers, because the entry is in the repository and a reviewer
-reads the file. Whether a given host actually dispatches it is what that
-host's shape rule (`muse-hooks-valid`, `grok-hooks-valid`,
-`cursor-hooks-valid`, `antigravity-hooks-valid`) reports.
+In every dialect with handler types, a handler is inventoried whichever
+host's file it sits in — an `http` handler in `.muse/hooks.json` is reported
+even though Muse runs only `command` handlers, because the entry is in the
+repository and a reviewer reads the file. Whether a given host actually
+dispatches it is what that host's shape rule (`muse-hooks-valid`,
+`grok-hooks-valid`, `cursor-hooks-valid`, `antigravity-hooks-valid`)
+reports.
+
+An Agent Plugins `hooks.json` has no handler types: each entry's `command`
+and `args` are inventoried, and other keys are left to
+`agent-plugin-hooks-valid`. When another host also reads the file, such as a
+Codex plugin that declares it, that host's reading is inventoried too, and a
+handler both readings expose is reported once.
 
 A prompt handler is named by its text: `prompt:<text>` in the nested shape
 Claude Code defines, and the same spelling for a Cursor `type: "prompt"`
@@ -75,6 +82,11 @@ that say what it invokes:
 | `http` | `http:<url>` |
 | `prompt` | `prompt:<prompt>` |
 | `agent` | `agent:<prompt>` |
+
+Claude Code can also load a module declared in `hooks/hooks.json`. To
+allow a module, prefix its declared path with `module:`, as in
+`module:./register.js`. This rule inventories each path even if the
+declaration fails `claude-hooks-valid`.
 
 A handler missing those fields falls back to its bare type — `http` on its
 own, say. That entry permits every payload-less `http` handler in the

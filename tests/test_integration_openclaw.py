@@ -8,6 +8,7 @@ import pytest
 
 from skillsaw.context import RepositoryContext
 from skillsaw.repository_types import RepositoryType
+from skillsaw.formats.openclaw import manifest_field_errors
 from skillsaw.lint_target import (
     OpenClawPluginConfigNode,
     OpenClawPackageConfigNode,
@@ -39,6 +40,23 @@ def lint(repo, *args):
     return result.returncode, json.loads(result.stdout)["violations"]
 
 
+def test_forced_type_keeps_description_routing(tmp_path):
+    # OPENCLAW_PLUGIN is a skill repo type, so forcing it must not silence
+    # the routing check auto detection runs on the plugin's skills. No
+    # --rule here: that force-enables the rule and bypasses repo_types.
+    repo = copy_fixture("routing", tmp_path)
+    found = {}
+    for args in ([], ["--type", "openclaw-plugin"]):
+        result = run_cli(["lint", str(repo), "--format", "json"] + args)
+        found[tuple(args)] = sorted(
+            (Path(v["file_path"]).as_posix(), v["line"])
+            for v in json.loads(result.stdout)["violations"]
+            if v["rule_id"] == "content-description-routing"
+        )
+    assert found[()] == [("skills/sheet-schema/SKILL.md", 3)]
+    assert found[("--type", "openclaw-plugin")] == found[()]
+
+
 def test_native_json5_and_declared_skills(tmp_path):
     repo = copy_fixture("valid", tmp_path)
     context = RepositoryContext(repo)
@@ -58,6 +76,30 @@ def test_errors_are_separate_and_file_level(tmp_path):
     assert {v["rule_id"] for v in violations} == set(RULES.split(","))
     assert sum(v["rule_id"] == "openclaw-manifest-valid" for v in violations) == 2
     assert all(not v.get("line") for v in violations)
+
+
+def test_manifest_fields_that_reject_the_plugin(tmp_path):
+    """OpenClaw v2026.12.18 refuses to load a manifest over each of these."""
+    rc, violations = lint(copy_fixture("manifest-fields", tmp_path))
+    assert rc == 1
+    assert {(v["rule_id"], v["severity"]) for v in violations} == {
+        ("openclaw-manifest-valid", "error")
+    }
+    assert sorted(v["message"] for v in violations) == [
+        "'agentSkillsDir' must be one folder name of letters, digits, '.', '_' and '-', "
+        "starting with a letter or digit",
+        "'generationOverlap' must be a boolean",
+        "'memoryBackends' must be a boolean",
+        "Plugin id 'openclaw' is reserved by OpenClaw core",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("value", "valid"),
+    [("skills.v2", True), ("a_b-c", True), ("", False), (".hidden", False), ("../up", False)],
+)
+def test_agent_skills_dir_is_one_folder_name(value, valid):
+    assert (manifest_field_errors({"agentSkillsDir": value}) == []) is valid
 
 
 def test_package_only_requires_native_manifest(tmp_path):
@@ -308,7 +350,11 @@ def test_mcp_normalization_matches_native_loader_boundary(tmp_path):
         ("[]", "expected an object"),
         ('{"openclaw":42}', "'openclaw' must be an object"),
         ('{"openclaw":{"extensions":[42]}}', "array of non-empty strings"),
-        ('{"openclaw":{"extensions":[]}}', "empty extension list"),
+        # OpenClaw rejects an empty list; it does not fall back to index.*.
+        (
+            '{"openclaw":{"extensions":[]}}',
+            "empty extension list is rejected; OpenClaw neither loads nor installs",
+        ),
         ('{"openclaw":{"extensions":["../outside.js"]}}', "escapes the plugin directory"),
     ],
 )

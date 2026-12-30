@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Python 3.9+
+- Python 3.11+
 - [uv](https://docs.astral.sh/uv/) (recommended) or pip
 - GNU Make
 
@@ -22,7 +22,7 @@ make test-coverage  # what CI's coverage job runs
 ```
 
 Both targets run in parallel via pytest-xdist (`-n auto`). Tests run
-against Python 3.9–3.14 in CI. Locally, your active Python version is used.
+against Python 3.11–3.15 in CI. Locally, your active Python version is used.
 
 Most integration tests use `tests/cli_runner.py` to invoke the CLI in-process,
 with arguments, streams, environment and working directory isolated for each call.
@@ -43,6 +43,17 @@ make lint         # check formatting (CI uses this)
 ```
 
 Black is configured for line-length 100 in `pyproject.toml`.
+
+## VS Code pilot
+
+The optional VS Code diagnostics pilot lives in `editors/vscode/`. Its
+dependency-free runtime invokes the installed CLI. With Node.js 22+, run
+`npm ci --ignore-scripts`, `npm run lint`, `npm test`, and
+`xvfb-run -a npm run test:host` there to check the bridge and real VS Code
+host; `npm run package` builds the locally installable VSIX. See the
+[pilot README](editors/vscode/README.md#development-and-verification) for
+the CLI override and supported limits. The publisher fixture is also covered
+by the Python suite.
 
 ## Benchmarking
 
@@ -116,7 +127,9 @@ See `.claude/rules/development.md` for the full guide. Key points:
   `False` for opt-in; never `True` for new rules) and `default_severity()`.
   `LinterConfig.default()` is generated from these
 - Set `repo_types` to control when `enabled: auto` fires
-- Set `since` to the next release version so existing configs aren't surprised
+- Set `since` to the version on `main` (`src/skillsaw/__init__.py`), so configs pinned to an
+  older version do not get the rule. A test rejects a later version. The release
+  PR sets `since` on new rule IDs to the version that first ships them.
 - Report line numbers in violations whenever possible
 - Add tests in `tests/test_<category>.py`
 - Run `make update` to regenerate docs

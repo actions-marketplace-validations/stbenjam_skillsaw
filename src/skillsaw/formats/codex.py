@@ -12,14 +12,14 @@ from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from skillsaw.paths import (
+    Resolver,
     contained_resolve,
-    safe_exists,
+    marker_escapes,
+    marker_manifest_is_contained,
     safe_is_dir,
     safe_is_file,
-    safe_is_symlink,
     safe_resolve,
 )
-from skillsaw.utils import read_json
 
 
 def codex_local_source_path(source: Any) -> Optional[str]:
@@ -138,6 +138,8 @@ CODEX_HOOK_EVENTS = frozenset(
         "SessionStart",
         "SessionEnd",
         "SubagentStart",
+        "PreModelRequest",
+        "PostModelRequest",
         "PreToolUse",
         "PermissionRequest",
         "PostToolUse",
@@ -166,7 +168,8 @@ CODEX_HOOK_REQUIRED_FIELDS: Mapping[str, Tuple[str, ...]] = {
 
 #: Optional fields per handler type and their non-null JSON types.
 #: ``timeout`` is in seconds; ``additionalContextLimit`` caps the context a
-#: command hook may return before Codex spills it to disk.
+#: hook may return before Codex spills it to disk. ``HookHandlerConfig`` in
+#: ``codex-rs/protocol/src/hooks.rs`` at rust-v0.180.0 is the source.
 CODEX_HOOK_OPTIONAL_FIELDS: Mapping[str, Mapping[str, Any]] = {
     "command": {
         "commandWindows": str,
@@ -174,13 +177,26 @@ CODEX_HOOK_OPTIONAL_FIELDS: Mapping[str, Mapping[str, Any]] = {
         "statusMessage": str,
         "additionalContextLimit": int,
         "async": bool,
+        "onFailure": str,
+        "includeWorkspaceRoots": bool,
     },
     "mcp_tool": {
         "input": dict,
         "timeout": (int, float),
         "statusMessage": str,
+        "additionalContextLimit": int,
+        "onFailure": str,
+        "includeWorkspaceRoots": bool,
     },
 }
+
+#: String fields Codex decodes as an enum; any other value fails the decode.
+CODEX_HOOK_FIELD_CHOICES: Mapping[str, Tuple[str, ...]] = {
+    "onFailure": ("continue", "block"),
+}
+
+#: Events that cannot block, so Codex skips a handler with ``onFailure: block``.
+CODEX_HOOK_NON_BLOCKING_EVENTS = frozenset({"SessionEnd", "PreModelRequest", "PostModelRequest"})
 
 #: Released Codex 0.153.2's ``MatcherGroup.matcher: Option<String>``
 #: accepts JSON null as unset, alongside an absent field.
@@ -188,11 +204,14 @@ CODEX_HOOK_MATCHER_TYPES = (str, type(None))
 
 #: Nullable optional handler fields from the same release's
 #: ``codex-rs/config/src/hook_config.rs``. These are ``Option<T>`` fields;
-#: the defaulted ``async`` boolean and ``input`` map do not accept null.
+#: the defaulted ``async`` and ``includeWorkspaceRoots`` booleans and the
+#: ``input`` map do not accept null.
 #: Canonical names only: an alias inherits its owning field's nullability.
 CODEX_HOOK_NULLABLE_FIELDS: Mapping[str, FrozenSet[str]] = {
-    "command": frozenset({"commandWindows", "timeout", "statusMessage", "additionalContextLimit"}),
-    "mcp_tool": frozenset({"timeout", "statusMessage"}),
+    "command": frozenset(
+        {"commandWindows", "timeout", "statusMessage", "additionalContextLimit", "onFailure"}
+    ),
+    "mcp_tool": frozenset({"timeout", "statusMessage", "additionalContextLimit", "onFailure"}),
 }
 
 #: Events whose ``matcher`` filters something. On any other event the field
@@ -436,7 +455,7 @@ def codex_inline_mcp_servers(plugin_dir: Path) -> List[Dict[str, Any]]:
     return inline_documents(codex_manifest(plugin_dir).get("mcpServers"), "mcpServers")
 
 
-def codex_manifest_is_contained(plugin_dir: Path) -> bool:
+def codex_manifest_is_contained(plugin_dir: Path, *, resolve: Resolver = safe_resolve) -> bool:
     """Whether *plugin_dir* carries a Codex manifest of its own.
 
     The authorship evidence the Claude rules stand down on, asked directly
@@ -448,19 +467,12 @@ def codex_manifest_is_contained(plugin_dir: Path) -> bool:
     manifest, and exempting on it would leave the directory covered by no
     rule at all.
     """
-    root = safe_resolve(plugin_dir)
-    if root is None:
-        return False
-    manifest_dir = plugin_dir / CODEX_PLUGIN_MANIFEST[0]
-    if contained_resolve(manifest_dir, root) is None:
-        return False
-    manifest = plugin_dir.joinpath(*CODEX_PLUGIN_MANIFEST)
-    if contained_resolve(manifest, root) is None:
-        return False
-    return safe_is_file(manifest)
+    return marker_manifest_is_contained(
+        plugin_dir, CODEX_PLUGIN_MANIFEST[0], CODEX_PLUGIN_MANIFEST[1], resolve=resolve
+    )
 
 
-def codex_marker_escapes(plugin_dir: Path) -> bool:
+def codex_marker_escapes(plugin_dir: Path, *, resolve: Resolver = safe_resolve) -> bool:
     """Whether *plugin_dir*'s ``.codex-plugin`` marker points out of the plugin.
 
     The containment half of :func:`codex_manifest_is_contained`, asked
@@ -470,14 +482,6 @@ def codex_marker_escapes(plugin_dir: Path) -> bool:
     (or a ``plugin.json`` inside it) that resolves elsewhere is another
     plugin's — or another tree's — and no claim may adopt it.
     """
-    root = safe_resolve(plugin_dir)
-    if root is None:
-        # Containment cannot be proven, so fail closed.
-        return True
-    manifest_dir = plugin_dir / CODEX_PLUGIN_MANIFEST[0]
-    if not (safe_exists(manifest_dir) or safe_is_symlink(manifest_dir)):
-        return False
-    if contained_resolve(manifest_dir, root) is None:
-        return True
-    manifest = plugin_dir.joinpath(*CODEX_PLUGIN_MANIFEST)
-    return safe_exists(manifest) and contained_resolve(manifest, root) is None
+    return marker_escapes(
+        plugin_dir, CODEX_PLUGIN_MANIFEST[0], CODEX_PLUGIN_MANIFEST[1], resolve=resolve
+    )

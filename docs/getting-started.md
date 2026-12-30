@@ -1,7 +1,7 @@
 # Getting Started
 
 No install required — run with `uvx skillsaw` (or [install](#installation)
-it for repeated use).
+it for repeated use). skillsaw requires Python 3.11 or newer.
 
 ## Quick Start
 
@@ -87,6 +87,12 @@ versions in GitHub Actions workflows, Makefile targets, and pre-commit hooks.
     pip install skillsaw
     ```
 
+=== "Homebrew"
+
+    ```bash
+    brew install stbenjam/tap/skillsaw
+    ```
+
 === "From source"
 
     ```bash
@@ -156,6 +162,10 @@ Violations that `skillsaw fix` can resolve automatically are marked with
 |------|---------|
 | `0` | Success (no violations at or above the failure threshold) |
 | `1` | Failure (errors found; warnings in strict mode; any violation with `fail-on: info`) |
+| `2` | Usage error (invalid arguments or a removed command such as `skillsaw docs`) |
+
+Advisory `unknown-rule` notices for unknown or removed rule IDs in
+`.skillsaw.yaml` never fail a run, at any threshold.
 
 ## More Commands
 
@@ -177,6 +187,9 @@ skillsaw init
 
 # Verbose output (includes info-level findings)
 skillsaw -v
+
+# Quiet output for CI logs: silent when clean, findings and summary otherwise
+skillsaw -q
 
 # Strict mode (warnings become errors)
 skillsaw --strict

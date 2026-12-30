@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 from ._parser import _build_parser
 
@@ -19,9 +20,16 @@ _SUBCOMMANDS = {
     "badge",
     "plugins",
     "port",
+    "pull",
 }
 
 _DEPRECATED_COMMANDS = frozenset({"add"})
+
+# Commands removed in a release stay reserved: falling through to the
+# implicit lint path would run `skillsaw lint docs --output site.html` and
+# overwrite the page an old CI step meant to generate. A plugin registering
+# the name still wins, like any other plugin subcommand.
+_REMOVED_COMMANDS = {"docs": "0.21.0"}
 
 
 def _warn_deprecated_command(command: str) -> None:
@@ -30,6 +38,17 @@ def _warn_deprecated_command(command: str) -> None:
         "in an upcoming release.",
         file=sys.stderr,
     )
+
+
+def _exit_removed_command(command: str) -> None:
+    print(
+        f"Error: 'skillsaw {command}' was removed in {_REMOVED_COMMANDS[command]}. "
+        "It generated repository documentation and has no replacement; see "
+        "https://skillsaw.org/upgrading-0.21/. To lint a directory named "
+        f"'{command}', run 'skillsaw lint {command}'.",
+        file=sys.stderr,
+    )
+    sys.exit(2)
 
 
 def _tolerate_unencodable_output() -> None:
@@ -50,6 +69,20 @@ def _tolerate_unencodable_output() -> None:
             reconfigure(errors="replace")
         except (ValueError, OSError):
             pass
+
+
+def _served_skills(parser, args, *, paths_given: bool) -> bool:
+    """Whether the command runs over skills fetched from MCP servers."""
+    if args.mcp_servers or args.mcp_config:
+        if paths_given:
+            parser.error(
+                "--mcp-server and --mcp-config take the place of a path; "
+                "run local paths separately"
+            )
+        return True
+    if args.mcp_headers:
+        parser.error("--mcp-header needs a --mcp-server URL")
+    return False
 
 
 def main():
@@ -79,12 +112,19 @@ def main():
             exe = find_plugin_command(sys.argv[1])
             if exe is not None:
                 sys.exit(run_plugin_command(exe, sys.argv[1], sys.argv[2:]))
+            if sys.argv[1] in _REMOVED_COMMANDS:
+                _exit_removed_command(sys.argv[1])
         sys.argv.insert(1, "lint")
 
     parser = _build_parser()
     args = parser.parse_args()
 
     if args.command == "lint":
+        if _served_skills(parser, args, paths_given=bool(args.path)):
+            from ._mcp_skills import _run_lint_mcp_skills
+
+            _run_lint_mcp_skills(args)
+            return
         from ._lint import _run_lint
 
         _run_lint(args)
@@ -125,9 +165,22 @@ def main():
 
         _run_port(args)
     elif args.command == "tree":
+        if _served_skills(parser, args, paths_given=args.path is not None):
+            from ._mcp_skills import _run_tree_mcp_skills
+
+            _run_tree_mcp_skills(args)
+            return
         from ._tree import _run_tree
 
+        if args.path is None:
+            args.path = Path.cwd()
         _run_tree(args)
+    elif args.command == "pull":
+        if not (args.mcp_servers or args.mcp_config):
+            parser.error("pull needs --mcp-server or --mcp-config")
+        from ._mcp_skills import _run_pull
+
+        _run_pull(args)
 
 
 def claudelint_shim():

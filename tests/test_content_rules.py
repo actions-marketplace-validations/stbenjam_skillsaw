@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from skillsaw.config import LinterConfig
-from skillsaw.context import RepositoryContext
+from skillsaw.context import RepositoryContext, RepositoryType
 from skillsaw.rule import AutofixConfidence, Severity
 from skillsaw.rules.builtin.content_rules import (
     ContentWeakLanguageRule,
@@ -399,6 +399,46 @@ class TestContentSectionLengthRule:
         violations = ContentSectionLengthRule().check(context)
         assert len(violations) >= 1
         assert violations[0].line == 1
+
+    @staticmethod
+    def _table(rows: int) -> list[str]:
+        return ["| Rule | Severity | Fix |", "|------|----------|-----|"] + [
+            f"| `rule-{i}` | warning | Rename the export `item{i}` and update every importer |"
+            for i in range(rows)
+        ]
+
+    def test_table_dominated_section_passes(self, temp_dir):
+        lines = ["# Catalogue", "", "Look up a rule by id.", ""] + self._table(80)
+        (temp_dir / "CLAUDE.md").write_text("\n".join(lines) + "\n")
+        context = RepositoryContext(temp_dir)
+        assert ContentSectionLengthRule().check(context) == []
+
+    def test_long_prose_beside_table_still_reported(self, temp_dir):
+        prose = [
+            f"Before step {i}, confirm the staging deploy finished and the smoke tests passed."
+            for i in range(40)
+        ]
+        lines = ["# Release", ""] + self._table(80) + [""] + prose
+        (temp_dir / "CLAUDE.md").write_text("\n".join(lines) + "\n")
+        context = RepositoryContext(temp_dir)
+        (violation,) = ContentSectionLengthRule().check(context)
+        assert violation.line == 1
+        assert "excluding tables" in violation.message
+        # Only the prose is measured: ~len(prose)/4, not the table's ~2,000.
+        reported = int(re.search(r"~(\d+) tokens", violation.message).group(1))
+        assert abs(reported - len("\n".join(prose)) // 4) <= 2
+
+    def test_table_only_excluded_from_its_own_section(self, temp_dir):
+        prose = [
+            f"Configure the application setting number {i} to the recommended production value."
+            for i in range(40)
+        ]
+        lines = ["# Reference", ""] + self._table(80) + ["", "# Setup", ""] + prose
+        (temp_dir / "CLAUDE.md").write_text("\n".join(lines) + "\n")
+        context = RepositoryContext(temp_dir)
+        (violation,) = ContentSectionLengthRule().check(context)
+        assert violation.message.startswith("Section 'Setup' is ~")
+        assert "excluding tables" not in violation.message
 
 
 class TestContentContradictionRule:
@@ -1638,7 +1678,45 @@ class TestContentInconsistentTerminologyRule:
         )
         context = RepositoryContext(temp_dir)
         violations = ContentInconsistentTerminologyRule().check(context)
-        assert not any("PR/pull request/merge request" in v.message for v in violations)
+        assert not any("PR/pull request" in v.message for v in violations)
+
+    def test_gitlab_merge_request_not_a_pull_request_variant(self, temp_dir):
+        """Regression for issue #736: GitLab's "merge request" names the
+        other forge's object, not a variant spelling of "PR"."""
+        (temp_dir / "CLAUDE.md").write_text(
+            "Open a PR against main. Post findings as PR comments on GitHub.\n"
+        )
+        (temp_dir / "AGENTS.md").write_text(
+            "On GitLab, run in merge request pipelines and comment on the merge request.\n"
+        )
+        context = RepositoryContext(temp_dir)
+        assert ContentInconsistentTerminologyRule().check(context) == []
+
+    def test_pr_and_pull_request_still_inconsistent(self, temp_dir):
+        (temp_dir / "CLAUDE.md").write_text("Open a PR against main.\n")
+        (temp_dir / "AGENTS.md").write_text("Wait for review on the PR.\n")
+        (temp_dir / "GEMINI.md").write_text("Open a pull request against main.\n")
+        context = RepositoryContext(temp_dir)
+        violations = ContentInconsistentTerminologyRule().check(context)
+        assert [v.file_path.name for v in violations] == ["GEMINI.md"]
+        assert "PR/pull request" in violations[0].message
+
+    def test_legacy_pr_group_name_is_alias(self):
+        rule = ContentInconsistentTerminologyRule(
+            {"groups": {"PR/pull request/merge request": "off"}}
+        )
+        assert rule._group_overrides == {"PR/pull request": None}
+
+    @pytest.mark.parametrize(
+        "groups",
+        [
+            {"PR/pull request/merge request": "off", "PR/pull request": "warning"},
+            {"PR/pull request": "warning", "PR/pull request/merge request": "off"},
+        ],
+    )
+    def test_current_pr_group_name_wins_over_alias(self, groups):
+        rule = ContentInconsistentTerminologyRule({"groups": groups})
+        assert rule._group_overrides == {"PR/pull request": Severity.WARNING}
 
     def test_code_span_path_not_counted(self, temp_dir):
         """Regression for issue #427: a path segment inside a code span
@@ -2339,6 +2417,101 @@ class TestContentBrokenInternalReferenceRule:
         assert len(violations) == 1
         assert "did you mean 'style\\guide.md'?" in violations[0].message
 
+    @staticmethod
+    def _claude_plugin(root):
+        (root / ".claude-plugin").mkdir()
+        (root / ".claude-plugin" / "plugin.json").write_text(
+            json.dumps({"name": "demo", "description": "Demo plugin"})
+        )
+        skill = root / "skills" / "review"
+        (skill / "references").mkdir(parents=True)
+        (skill / "pipeline.md").write_text("# Pipeline\n")
+        (root / "scripts").mkdir()
+        (root / "scripts" / "run.sh").write_text("echo run\n")
+        return skill
+
+    def test_claude_path_variables_resolve_from_skill_and_plugin_dirs(self, temp_dir):
+        skill = self._claude_plugin(temp_dir)
+        links = (
+            "Follow [the pipeline](${CLAUDE_SKILL_DIR}/pipeline.md) and run\n"
+            "[the script](${CLAUDE_PLUGIN_ROOT}/scripts/run.sh).\n"
+        )
+        (skill / "SKILL.md").write_text(
+            "---\nname: review\ndescription: Review code\n---\n\n" + links
+        )
+        (skill / "references" / "steps.md").write_text("# Steps\n\n" + links)
+        context = RepositoryContext(temp_dir)
+        assert ContentBrokenInternalReferenceRule().check(context) == []
+
+    def test_missing_claude_path_variable_target_keeps_the_variable(self, temp_dir):
+        skill = self._claude_plugin(temp_dir)
+        content = (
+            "---\nname: review\ndescription: Review code\n---\n\n"
+            "Follow [the pipeline](${CLAUDE_SKILL_DIR}/pipline.md).\n"
+        )
+        (skill / "SKILL.md").write_text(content)
+        context = RepositoryContext(temp_dir)
+        rule = ContentBrokenInternalReferenceRule()
+        violations = rule.check(context)
+        assert len(violations) == 1
+        assert "(${CLAUDE_SKILL_DIR}/pipline.md)" in violations[0].message
+        assert "did you mean '${CLAUDE_SKILL_DIR}/pipeline.md'?" in violations[0].message
+        [result] = rule.fix(context, violations)
+        assert result.fixed_content == content.replace("pipline.md", "pipeline.md")
+
+    def test_project_claude_dir_inside_a_plugin_has_no_plugin_root(self, temp_dir):
+        self._claude_plugin(temp_dir)
+        (temp_dir / ".claude" / "commands").mkdir(parents=True)
+        (temp_dir / ".claude" / "commands" / "release.md").write_text(
+            "---\ndescription: Cut a release\n---\n\n"
+            "Run [the script](${CLAUDE_PLUGIN_ROOT}/scripts/run.sh) first.\n"
+        )
+        violations = ContentBrokenInternalReferenceRule().check(RepositoryContext(temp_dir))
+        assert [Path(v.file_path).name for v in violations] == ["release.md"]
+
+    def test_plugin_root_resolves_under_a_forced_codex_type(self, temp_dir):
+        skill = self._claude_plugin(temp_dir)
+        (temp_dir / ".codex-plugin").mkdir()
+        (temp_dir / ".codex-plugin" / "plugin.json").write_text(
+            json.dumps({"name": "demo", "version": "1.0.0", "description": "Demo plugin"})
+        )
+        (skill / "SKILL.md").write_text(
+            "---\nname: review\ndescription: Review code\n---\n\n"
+            "Run [the script](${CLAUDE_PLUGIN_ROOT}/scripts/run.sh).\n"
+        )
+        context = RepositoryContext(temp_dir, repo_types={RepositoryType.CODEX_PLUGIN})
+        assert ContentBrokenInternalReferenceRule().check(context) == []
+
+    def test_reference_style_suggestion_shows_the_variable_as_written(self, temp_dir):
+        skill = self._claude_plugin(temp_dir)
+        (skill / "SKILL.md").write_text(
+            "---\nname: review\ndescription: Review code\n---\n\n"
+            "Follow [the pipeline][pipeline].\n\n"
+            "[pipeline]: ${CLAUDE_SKILL_DIR}/pipline.md\n"
+        )
+        violations = ContentBrokenInternalReferenceRule().check(RepositoryContext(temp_dir))
+        assert len(violations) == 1
+        assert "did you mean '${CLAUDE_SKILL_DIR}/pipeline.md'?" in violations[0].message
+
+    def test_project_claude_dir_has_no_plugin_root(self, temp_dir):
+        claude = temp_dir / ".claude"
+        (claude / "scripts").mkdir(parents=True)
+        (claude / "scripts" / "run.sh").write_text("echo run\n")
+        (claude / "skills" / "review").mkdir(parents=True)
+        (claude / "skills" / "review" / "pipeline.md").write_text("# Pipeline\n")
+        (claude / "skills" / "review" / "SKILL.md").write_text(
+            "---\nname: review\ndescription: Review code\n---\n\n"
+            "Follow [the pipeline](${CLAUDE_SKILL_DIR}/pipeline.md) and run\n"
+            "[the script](${CLAUDE_PLUGIN_ROOT}/scripts/run.sh).\n"
+        )
+        context = RepositoryContext(temp_dir)
+        violations = ContentBrokenInternalReferenceRule().check(context)
+        assert len(violations) == 1
+        assert violations[0].message.startswith(
+            "Broken internal link: [the script](${CLAUDE_PLUGIN_ROOT}/scripts/run.sh)"
+            " — target does not exist"
+        )
+
 
 class TestContentUnlinkedInternalReferenceRule:
     def test_rule_metadata(self):
@@ -2687,6 +2860,75 @@ class TestContentPlaceholderTextRule:
         context = RepositoryContext(temp_dir)
         violations = ContentPlaceholderTextRule().check(context)
         assert len(violations) == 0
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            # cellebrite-labs/ghidra-rpc .pi/prompts/process-feedback.md
+            "   - **Add to TODO** — larger features, uncertain design decisions, "
+            "or items that need human review",
+            "4. **Update TODO.md:**",
+            '   - Add items marked "add to TODO" under `## Open Features` with a date reference',
+            # tmdgusya/roach-pi agents/plan-validator.md, reviewer-risk.md
+            "   - Placeholder code (TODO, FIXME, stubs)",
+            '3. **Placeholder scan** of every field: TBD, TODO, "appropriate", '
+            '"handle edge cases", prose where a decision belongs.',
+            "- **C2:** Is the contract free of placeholder text (TBD / TODO / "
+            '"appropriate" / "handle edge cases" / prose where a decision belongs)?',
+            "Track open work in TODO.txt and FIXME.md.",
+            "Remove the FIXME once the migration lands.",
+            "Check your TODO list before starting.",
+        ],
+    )
+    def test_marker_named_not_left(self, temp_dir, line):
+        """A marker used as a filename, a list of markers, or a noun is not
+        a placeholder left in the text."""
+        (temp_dir / "CLAUDE.md").write_text(f"# Workflow\n\n{line}\n")
+        context = RepositoryContext(temp_dir)
+        assert ContentPlaceholderTextRule().check(context) == []
+
+    @pytest.mark.parametrize(
+        "line, marker",
+        [
+            ("TODO: add example", "TODO"),
+            ("TODO fill in the deploy steps", "TODO"),
+            ("FIXME", "FIXME"),
+            ("XXX", "XXX"),
+            ("See TODO.md. TODO: document the release flow.", "TODO"),
+            ("Markers (TODO, TODO) are banned here.", "TODO"),
+            ("Deploy steps: TODO", "TODO"),
+            ("Go to the ops runbook (TODO)", "TODO"),
+        ],
+    )
+    def test_marker_left_still_flagged(self, temp_dir, line, marker):
+        (temp_dir / "CLAUDE.md").write_text(f"# Workflow\n\n{line}\n")
+        context = RepositoryContext(temp_dir)
+        violations = ContentPlaceholderTextRule().check(context)
+        assert len(violations) == 1
+        assert violations[0].line == 3
+        assert f"'{marker}'" in violations[0].message
+
+    @pytest.mark.parametrize(
+        "line, markers",
+        [
+            ("- TODO/FIXME: fill in the deploy steps.", {"TODO", "FIXME"}),
+            ("- TODO, FIXME: fill in the rollback steps.", {"TODO", "FIXME"}),
+            ("Owner: TBD, TODO: assign an on-call owner.", {"TODO"}),
+            ("- [ ] TODO, HACK: fix auth", {"TODO"}),
+            ("Update the TODO: add real rollback steps here.", {"TODO"}),
+            ("Ask the TODO(alice) owner before merging.", {"TODO"}),
+            ("TODO.Implement retries", {"TODO"}),
+            ("Call XXX.XXX.XXXX for support.", {"XXX"}),
+            ("Enter your XXX API key before deploying.", {"XXX"}),
+        ],
+    )
+    def test_marker_left_behind_a_list_or_determiner(self, temp_dir, line, markers):
+        """A marker, or a list of them, followed by ':' or '(' is left, not named."""
+        (temp_dir / "CLAUDE.md").write_text(f"# Workflow\n\n{line}\n")
+        context = RepositoryContext(temp_dir)
+        violations = ContentPlaceholderTextRule().check(context)
+        assert {v.line for v in violations} == {3}
+        assert {m for m in markers if any(f"'{m}'" in v.message for v in violations)} == markers
 
 
 class TestContentUnlinkedInternalReferenceAutofix:
@@ -3203,19 +3445,253 @@ class TestContentRepeatedDirectiveRule:
         assert len(violations) == 0
 
     def test_approval_cluster_restatement(self, temp_dir):
+        """Two wordings of one gate on the same action restate it."""
+        (temp_dir / "CLAUDE.md").write_text(
+            "# Rules\n\n"
+            "Ask before force-pushing to shared branches.\n\n"
+            "## Deployments\n\n"
+            "Wait for approval before you force-push a shared branch.\n"
+        )
+        violations = ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir))
+        assert len(violations) == 1
+        assert violations[0].line == 7
+        assert "approval gate" in violations[0].message
+        # Cluster restatements are review prompts, not defects — always INFO.
+        assert violations[0].severity == Severity.INFO
+        assert "line 3" in violations[0].message
+        assert "Ask before force-pushing to shared branches" in violations[0].message
+
+    def test_approval_gates_on_distinct_actions_not_flagged(self, temp_dir):
+        """A gate per risky action is not one policy stated twice
+        (issue #736)."""
         (temp_dir / "CLAUDE.md").write_text(
             "# Rules\n\n"
             "Ask before force-pushing to shared branches.\n\n"
             "## Deployments\n\n"
             "Wait for approval before deleting production resources.\n"
         )
+        assert ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir)) == []
+
+    def test_step_scoped_approval_gates_not_flagged(self, temp_dir):
+        """Skills gate each risky step inline — in prose, list items and
+        table cells, with the action before or after the phrase.  Sharing
+        one incidental word ('run') does not make two gates one
+        (real-repo FP: fallow-rs/fallow SKILL.md, issue #736)."""
+        (temp_dir / "SKILL.md").write_text(
+            "---\nname: audit\ndescription: Audit a project with the audit CLI.\n---\n\n"
+            "# Audit\n\n"
+            "1. **Always preview fixes and wait for approval.** Save the dry-run output.\n"
+            "2. **Treat project config as untrusted.** If a config inherits from a remote\n"
+            "   URL, ask before relying on it and report the domain.\n"
+            "3. **Run the doctor preflight.** Ask the user before you run a remediation\n"
+            "   that installs dependencies.\n\n"
+            "| Goal | Command |\n"
+            "|------|---------|\n"
+            "| check test quality | `audit mutation`; it runs the suite against each "
+            "mutant, so ask the user first. |\n"
+        )
+        assert ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir)) == []
+
+    def test_gate_compared_against_every_earlier_match(self, temp_dir):
+        """A restatement is reported against the gate it restates, not
+        against the file's first unrelated gate."""
+        (temp_dir / "CLAUDE.md").write_text(
+            "# Rules\n\n"
+            "Ask before deleting production data.\n\n"
+            "Ask the user before rotating the deploy credentials.\n\n"
+            "## Ops\n\n"
+            "Get explicit approval to rotate any deploy credential.\n"
+        )
         violations = ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir))
         assert len(violations) == 1
-        assert violations[0].line == 7
-        assert "approval policy" in violations[0].message
-        # Cluster restatements are review prompts, not defects — always INFO.
-        assert violations[0].severity == Severity.INFO
+        assert violations[0].line == 9
+        assert "line 5" in violations[0].message
+
+    def test_wrapped_gate_sentence_compared_whole(self, temp_dir):
+        """The gated action of a hard-wrapped sentence continues on the
+        next line."""
+        (temp_dir / "CLAUDE.md").write_text(
+            "# Rules\n\n"
+            "Before you start, wait for approval before dropping\n"
+            "database tables. Then continue with the migration.\n\n"
+            "## Cleanup\n\n"
+            "- Ask first: dropping database tables cannot be undone.\n"
+        )
+        violations = ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir))
+        assert len(violations) == 1
+        assert violations[0].line == 8
         assert "line 3" in violations[0].message
+
+    def test_blockquoted_wrapped_gates_keep_their_actions(self, temp_dir):
+        """A quoted sentence wraps onto '>'-prefixed lines of one paragraph;
+        the distinguishing words there stay part of its action."""
+        (temp_dir / "CLAUDE.md").write_text(
+            "# Rules\n\n"
+            "> Ask before running\n"
+            "> `make test` against the staging cluster.\n\n"
+            "## Linting\n\n"
+            "> Wait for approval before running\n"
+            "> `make lint` with the autofix flag.\n"
+        )
+        assert ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir)) == []
+
+    @pytest.mark.parametrize(
+        "first, second",
+        [
+            (
+                "> Ask before running\n> `make test`.",
+                "> Wait for approval before running\n> `make lint`.",
+            ),
+            ("Ask before running `git pull`.", "Wait for approval before running `git push`."),
+            ("Ask before opening port 443.", "Confirm before opening port 8080."),
+            ("Ask before pressing <kbd>Enter</kbd>.", "Confirm before pressing <kbd>Escape</kbd>."),
+        ],
+    )
+    def test_distinct_gate_targets(self, temp_dir, first, second):
+        (temp_dir / "CLAUDE.md").write_text(f"{first}\n\n{second}\n")
+        assert ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir)) == []
+
+    def test_gate_limit_preserves_custom_clusters(self, temp_dir):
+        (temp_dir / "CLAUDE.md").write_text(
+            "Deploy only from main.\nShip exclusively from tags.\nDeploy only after testing.\n"
+            "1. Ask before opening port 443.\n2. Confirm before deploying.\n"
+            "3. Wait for approval before opening port 443.\n"
+        )
+        config = {"extra-clusters": {"deploy-source": ["deploy only", "ship exclusively"]}}
+        context = RepositoryContext(temp_dir)
+        assert sorted(v.line for v in ContentRepeatedDirectiveRule(config).check(context)) == [
+            2,
+            3,
+            6,
+        ]
+        limited = ContentRepeatedDirectiveRule({**config, "similarity-max-directives": 2})
+        assert sorted(v.line for v in limited.check(context)) == [2, 3]
+
+    def test_short_command_names_distinguish_gates(self, temp_dir):
+        (temp_dir / "CLAUDE.md").write_text(
+            "# Rules\n\n"
+            "Ask before you run rm.\n\n"
+            "## Data\n\n"
+            "Wait for approval before you run db migrations.\n"
+        )
+        assert ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir)) == []
+
+    def test_inflected_approval_words_are_not_actions(self, temp_dir):
+        """'asks'/'permissions' are approval vocabulary, so the two gates
+        share only 'job'."""
+        (temp_dir / "CLAUDE.md").write_text(
+            "# Rules\n\n"
+            "Ask before a job asks permissions to rotate keys.\n\n"
+            "## Data\n\n"
+            "Wait for approval before a job asks permissions to drop tables.\n"
+        )
+        assert ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir)) == []
+
+    def test_words_stemming_onto_function_words_stay_actions(self, temp_dir):
+        """'notes' and 'theme' stem onto 'not' and 'them'; they are still
+        what each gate covers."""
+        (temp_dir / "CLAUDE.md").write_text(
+            "# Rules\n\n"
+            "Ask before you edit the notes.\n\n"
+            "## Site\n\n"
+            "Wait for approval before you edit the theme.\n"
+        )
+        assert ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir)) == []
+
+    def test_actionless_earlier_gate_is_skipped_not_matched(self, temp_dir):
+        """An earlier 'Wait for approval.' names no action: a later gate is
+        compared past it, against the gates that do name one."""
+        (temp_dir / "CLAUDE.md").write_text(
+            "# Rules\n\n"
+            "Show the plan. Wait for approval.\n\n"
+            "## Data\n\n"
+            "Ask before dropping database tables.\n\n"
+            "## Cleanup\n\n"
+            "Get approval before you drop database tables.\n"
+        )
+        violations = ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir))
+        assert [v.line for v in violations] == [11]
+        assert "line 7" in violations[0].message
+
+    def test_inline_code_punctuation_does_not_end_the_gate_sentence(self, temp_dir):
+        """A ';' or '|' inside a code span belongs to the command, so both
+        gates cover all of `git fetch; git push`."""
+        (temp_dir / "CLAUDE.md").write_text(
+            "# Rules\n\n"
+            "Before running `git fetch; git push`, ask first.\n\n"
+            "## Release\n\n"
+            "Get permission before running `git fetch; git push`.\n"
+        )
+        violations = ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir))
+        assert [v.line for v in violations] == [7]
+
+    def test_code_span_wrapped_across_lines_is_still_compared(self, temp_dir):
+        """A multi-line code span has no single-line columns to blank, so
+        its punctuation ends the clause on both copies alike."""
+        (temp_dir / "CLAUDE.md").write_text(
+            "# Rules\n\n"
+            "Ask before running `git fetch;\n"
+            "git push` on main.\n\n"
+            "## Release\n\n"
+            "Ask before running `git fetch;\n"
+            "git push` on main.\n"
+        )
+        violations = ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir))
+        assert [v.line for v in violations] == [8]
+
+    def test_angle_bracket_placeholders_stay_in_the_action(self, temp_dir):
+        (temp_dir / "CLAUDE.md").write_text(
+            "# Rules\n\n"
+            "Ask before deleting <branch>.\n\n"
+            "## Files\n\n"
+            "Wait for approval before deleting <file>.\n"
+        )
+        assert ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir)) == []
+
+    def test_earliest_gate_phrase_on_a_line_names_the_action(self, temp_dir):
+        """The line's first phrase is 'wait for approval before deleting
+        branches', even though the 'ask before' pattern is listed first."""
+        (temp_dir / "CLAUDE.md").write_text(
+            "# Rules\n\n"
+            "Wait for approval before deleting release branches.\n\n"
+            "## Later\n\n"
+            "Wait for approval before deleting release branches; ask before\n"
+            "tagging.\n"
+        )
+        violations = ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir))
+        assert [v.line for v in violations] == [7]
+
+    def test_gate_naming_no_action_not_compared(self, temp_dir):
+        """'Wait for approval.' gates whatever its step does — two steps
+        each ending in one are two gates."""
+        (temp_dir / "CLAUDE.md").write_text(
+            "# Workflow\n\n"
+            "1. Show the migration plan. Wait for approval.\n"
+            "2. Apply the migration.\n"
+            "3. Run the smoke tests.\n"
+            "4. Show the rollout diff. Wait for approval.\n"
+        )
+        assert ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir)) == []
+
+    def test_gate_action_overlap_config(self, temp_dir):
+        (temp_dir / "CLAUDE.md").write_text(
+            "# Rules\n\n"
+            "Ask before force-pushing to shared branches.\n\n"
+            "## Later\n\n"
+            "Wait for approval before force-pushing to a release tag.\n"
+        )
+        # {force, push, shared, branch} vs {force, push, release, tag}: 2 of 4.
+        assert len(ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir))) == 1
+        strict = ContentRepeatedDirectiveRule({"gate-action-overlap": 0.75})
+        assert strict.check(RepositoryContext(temp_dir)) == []
+
+    def test_invalid_gate_action_overlap_rejected(self):
+        with pytest.raises(ValueError, match="gate-action-overlap"):
+            ContentRepeatedDirectiveRule({"gate-action-overlap": 0})
+        with pytest.raises(ValueError, match="gate-action-overlap"):
+            ContentRepeatedDirectiveRule({"gate-action-overlap": 1.5})
+        with pytest.raises(ValueError, match="gate-action-overlap"):
+            ContentRepeatedDirectiveRule({"gate-action-overlap": "half"})
 
     def test_code_blocks_not_scanned(self, temp_dir):
         (temp_dir / "CLAUDE.md").write_text(
@@ -3249,6 +3725,23 @@ class TestContentRepeatedDirectiveRule:
         )
         violations = rule.check(RepositoryContext(temp_dir))
         assert len(violations) == 1
+        assert "deploy-source policy" in violations[0].message
+
+    def test_extra_cluster_matches_restate_regardless_of_context(self, temp_dir):
+        """User clusters declare their patterns *are* the policy, so any
+        two matches restate it — unlike the built-in approval gates."""
+        (temp_dir / "CLAUDE.md").write_text(
+            "# Rules\n\n"
+            "Deploy only from the main branch.\n\n"
+            "## Later\n\n"
+            "Ship exclusively from tagged commits.\n"
+        )
+        rule = ContentRepeatedDirectiveRule(
+            {"extra-clusters": {"deploy-source": [r"\b(?:deploy|ship)\s+(?:only|exclusively)\b"]}}
+        )
+        violations = rule.check(RepositoryContext(temp_dir))
+        assert len(violations) == 1
+        assert violations[0].line == 7
         assert "deploy-source policy" in violations[0].message
 
     def test_invalid_threshold_rejected(self):
@@ -4735,20 +5228,20 @@ class TestContentRepeatedDirectiveTuning:
             "If you get permission errors when running the deploy script,\n"
             "check your kubeconfig points at the staging cluster.\n\n"
             "## Cleanup\n\n"
-            "Ask before deleting any production resources.\n"
+            "Ask before running the deploy script against production.\n"
         )
         assert ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir)) == []
 
     def test_genuine_get_permission_directive_still_clusters(self, temp_dir):
         (temp_dir / "CLAUDE.md").write_text(
             "# Rules\n\n"
-            "Get permission before rotating the deploy credentials.\n\n"
+            "Get permission before deleting production resources.\n\n"
             "## Cleanup\n\n"
             "Ask before deleting any production resources.\n"
         )
         violations = ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir))
         assert len(violations) == 1
-        assert "approval policy" in violations[0].message
+        assert "approval gate" in violations[0].message
 
     def test_html_wrapped_fenced_examples_not_scanned(self, temp_dir):
         """<Bad>/<Good> fences with no blank line after the tag are
@@ -4939,7 +5432,7 @@ class TestContentRuleFalsePositiveGuards:
         the policy stated in its body."""
         (temp_dir / "CLAUDE.md").write_text(
             "# Skill\n\n"
-            "### Step 4: Require Explicit Approval\n\n"
+            "### Step 4: Require Explicit Approval Before Applying Fixes\n\n"
             "Before applying changes, show the diff.\n\n"
             "## Rules\n\n"
             "Require explicit confirmation before applying fixes.\n"
@@ -5008,7 +5501,7 @@ class TestContentRuleFalsePositiveGuards:
             "# Rules\n\n"
             "Ask before force-pushing to shared branches.\n\n"
             "## Later\n\n"
-            "<!-- old rule: wait for approval before deleting data -->\n"
+            "<!-- old rule: wait for approval before force-pushing to shared branches -->\n"
             "Delete stale branches weekly.\n"
         )
         violations = ContentRepeatedDirectiveRule().check(RepositoryContext(temp_dir))

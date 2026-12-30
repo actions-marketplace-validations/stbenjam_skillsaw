@@ -15,11 +15,12 @@ Lint agent skills, plugins, and AI coding assistant context
 |------|-------------|---------|
 | `-c`, `--config` | Path to .skillsaw.yaml config file (default: auto-discover from the first path) |  |
 | `-v`, `--verbose` | Show info-level messages |  |
+| `-q`, `--quiet` | Text output only: print nothing when no findings are shown, and only the findings and summary otherwise (no banner or scan stats) |  |
 | `--strict` | Treat warnings as errors (equivalent to --fail-on warning; overrides the config file's strict/fail-on settings) |  |
 | `--fail-on` | Fail on violations at this severity or above (default: error; --strict is equivalent to --fail-on warning). Overrides the config file's strict/fail-on settings. (choices: error, warning, info) |  |
 | `--format` | Output format for stdout (default: text) (choices: text, json, sarif, html, code-climate, gitlab) | `text` |
 | `--output` | Write output to FILE. Format is inferred from extension (.htm, .html, .json, .sarif, .txt) or set explicitly with a FORMAT: prefix (e.g. gitlab:report.json). Use the prefix when an extension is ambiguous (e.g. .json could be json or gitlab/code-climate). Can be specified multiple times. |  |
-| `--type` | Replace packaging-type detection (repeatable). Tool types are always detected from the checkout, and plugin-contributed types too. Values: single-plugin, marketplace, agentskills, dot-claude, coderabbit, apm, promptfoo, codex-plugin, codex-marketplace, codex-project, agent-plugin, mcp-registry, cursor-plugin, cursor-marketplace, cursor, copilot, cline, devin, opencode, muse, grok-project, grok-plugin, grok-marketplace, kiro, gemini, qwen, agents-md, claude-md, skills-lock, antigravity-plugin, antigravity, openclaw-plugin, pi-package, pi. |  |
+| `--type` | Replace packaging-type detection (repeatable). Tool types are always detected from the checkout, and plugin-contributed types too. Values: single-plugin, marketplace, agentskills, dot-claude, coderabbit, ruler, rulesync, apm, promptfoo, codex-plugin, codex-marketplace, codex-project, agent-plugin, mcp-registry, cursor-plugin, cursor-marketplace, cursor, copilot, cline, devin, opencode, goose, muse, grok-project, grok-plugin, grok-marketplace, zcode-project, zcode-plugin, zcode-marketplace, kiro, gemini, qwen, agents-md, claude-md, skills-lock, antigravity-plugin, antigravity, openclaw-plugin, pi-package, pi. |  |
 | `--rule` | Only run these rules and their validation dependencies (repeatable). Config still comes from .skillsaw.yaml. |  |
 | `--skip-rule` | Skip these rules (repeatable). Cannot be combined with --rule. |  |
 | `--no-baseline` | Ignore baseline file even if .skillsaw-baseline.json exists |  |
@@ -27,6 +28,12 @@ Lint agent skills, plugins, and AI coding assistant context
 | `--no-plugins` | Skip rules from installed plugin packages (skillsaw.plugins entry points) |  |
 | `--no-progress` | Disable the interactive per-rule progress indicator (auto-disabled when stderr is not a terminal) |  |
 | `--color`, `--no-color` | Force ANSI colors and terminal hyperlinks on (--color) or off (--no-color). Default: color only when stdout is a terminal; FORCE_COLOR and NO_COLOR are also honored. |  |
+| `--mcp-server` | An http(s) server URL, or a command line that starts a stdio server (repeatable) |  |
+| `--mcp-header` | HTTP header for a single --mcp-server URL, e.g. an Authorization header (repeatable) |  |
+| `--mcp-config` | Every server in this MCP client config (.mcp.json, .vscode/mcp.json, ...), with its headers and environment |  |
+| `--mcp-timeout` | Seconds to wait for each response (default: 30) | `30.0` |
+| `--mcp-max-skills` | Skills listed and fetched per server (default: 256) | `256` |
+| `--mcp-max-bytes` | Response bytes read from each server, listing included (default: 64 MiB) | `67108864` |
 
 ### Path arguments
 
@@ -36,6 +43,20 @@ to the directory that owns it — never further out, so `lint` reads and
 from a plugin's root, so to run them name the plugin's root directory
 rather than a manifest file inside it. Duplicate paths and paths
 nested inside another named path are dropped.
+
+## `skillsaw pull`
+
+Fetch the Agent Skills MCP servers serve into a directory
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `-o`, `--output` | Directory for the skills, replacing an earlier pull there (required) |  |
+| `--mcp-server` | An http(s) server URL, or a command line that starts a stdio server (repeatable) |  |
+| `--mcp-header` | HTTP header for a single --mcp-server URL, e.g. an Authorization header (repeatable) |  |
+| `--mcp-config` | Every server in this MCP client config (.mcp.json, .vscode/mcp.json, ...), with its headers and environment |  |
+| `--mcp-timeout` | Seconds to wait for each response (default: 30) | `30.0` |
+| `--mcp-max-skills` | Skills listed and fetched per server (default: 256) | `256` |
+| `--mcp-max-bytes` | Response bytes read from each server, listing included (default: 64 MiB) | `67108864` |
 
 ## `skillsaw fix`
 
@@ -110,7 +131,15 @@ Display the repository lint tree
 | Flag | Description | Default |
 |------|-------------|---------|
 | `-c`, `--config` | Path to .skillsaw.yaml config file |  |
-| `--format` | Output format (default: text) (choices: text, dot) | `text` |
+| `--format` | Output format (default: text; json requires --codex-instructions) (choices: text, dot, json) | `text` |
+| `--codex-instructions` | Inspect Codex's selected project instruction chain and byte budget |  |
+| `--cwd` | Codex working directory relative to the supplied root (requires --codex-instructions) |  |
+| `--mcp-server` | An http(s) server URL, or a command line that starts a stdio server (repeatable) |  |
+| `--mcp-header` | HTTP header for a single --mcp-server URL, e.g. an Authorization header (repeatable) |  |
+| `--mcp-config` | Every server in this MCP client config (.mcp.json, .vscode/mcp.json, ...), with its headers and environment |  |
+| `--mcp-timeout` | Seconds to wait for each response (default: 30) | `30.0` |
+| `--mcp-max-skills` | Skills listed and fetched per server (default: 256) | `256` |
+| `--mcp-max-bytes` | Response bytes read from each server, listing included (default: 64 MiB) | `67108864` |
 
 ## `skillsaw baseline`
 

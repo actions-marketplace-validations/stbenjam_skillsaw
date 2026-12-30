@@ -45,10 +45,13 @@ jobs:
           echo "$ISSUES" | jq -c '.[]' | while read -r issue; do
             NUM=$(echo "$issue" | jq -r '.number')
 
-            # Find when agent label was added
-            LABEL_TIME=$(gh api "repos/${{ github.repository }}/issues/$NUM/events?per_page=100" \
-              --paginate --slurp \
-              --jq '[.[][] | select(.event == "labeled" and .label.name == "agent")] | last | .created_at')
+            # Find when agent label was added, and when the title last changed
+            EVENTS=$(gh api "repos/${{ github.repository }}/issues/$NUM/events?per_page=100" \
+              --paginate --slurp --jq '[.[][]]')
+            LABEL_TIME=$(echo "$EVENTS" \
+              | jq -r '[.[] | select(.event == "labeled" and .label.name == "agent")] | last | .created_at')
+            LAST_RENAME_TIME=$(echo "$EVENTS" \
+              | jq -r '[.[] | select(.event == "renamed")] | last | .created_at // ""')
 
             if [ -z "$LABEL_TIME" ] || [ "$LABEL_TIME" = "null" ]; then
               echo "Skipping issue #$NUM: current agent label has no resolvable label event" >&2
@@ -57,17 +60,17 @@ jobs:
               REPO_OWNER=${GITHUB_REPOSITORY%%/*}
               REPO_NAME=${GITHUB_REPOSITORY#*/}
               LAST_EDIT_TIME=$(gh api graphql \
-                -f query='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){userContentEdits(last:1){nodes{editedAt}}}}}' \
+                -f query='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){lastEditedAt}}}' \
                 -F owner="$REPO_OWNER" \
                 -F name="$REPO_NAME" \
                 -F number="$NUM" \
-                --jq '.data.repository.issue.userContentEdits.nodes[0].editedAt // ""')
+                --jq '.data.repository.issue.lastEditedAt // ""')
 
-              # A label approves the body as it existed at label time. Any
-              # later edit invalidates that approval; require the label to be
-              # removed and reapplied before exposing the new text.
-              if [ -n "$LAST_EDIT_TIME" ] && [[ "$LAST_EDIT_TIME" > "$LABEL_TIME" ]]; then
-                echo "Skipping issue #$NUM: body changed after agent label; reapply the label to approve it" >&2
+              # A label approves the title and body as they existed at label
+              # time. Any later edit invalidates that approval; require the
+              # label to be removed and reapplied before exposing the new text.
+              if [[ "$LAST_EDIT_TIME" > "$LABEL_TIME" ]] || [[ "$LAST_RENAME_TIME" > "$LABEL_TIME" ]]; then
+                echo "Skipping issue #$NUM: title or body changed after agent label; reapply the label to approve it" >&2
                 continue
               fi
 
@@ -76,7 +79,7 @@ jobs:
                 | jq --arg lt "$LABEL_TIME" --argjson collabs "$COLLABS" \
                 '[.[] | select(
                   (.user.login as $u | $collabs | index($u))
-                  or (.created_at <= $lt)
+                  or (.created_at <= $lt and .updated_at <= $lt)
                 ) | {user: .user.login, body: (.body // "" | gsub("(?s)<!--.*?-->"; "") | gsub("(?s)<!--.*"; "")), created_at}]')
 
               echo "$issue" | jq --arg lt "$LABEL_TIME" --argjson c "$COMMENTS" \
@@ -105,7 +108,7 @@ jobs:
 
       - name: Upload issue data
         if: steps.activity.outputs.issues != '[]'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: issue-data
           path: /tmp/issue-*.json
@@ -134,12 +137,12 @@ jobs:
           persist-credentials: false
 
       - name: Download issue data
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: issue-data
           path: /tmp
 
-      - uses: anthropics/claude-code-action@1f291e1cfe0f5fc21db2aef19af844591600ade7 # v1.0.206
+      - uses: anthropics/claude-code-action@eb56b6666facdbd501035f4a0269d8caee2e7a8b # v1.0.289
         with:
           prompt: |
             Use the skillsaw-issue-solver skill. Follow every step in the skill.
@@ -157,12 +160,12 @@ jobs:
           show_full_output: true
           claude_args: |
             --permission-mode auto
-            --model ${{ matrix.issue.fable && 'claude-fable-5' || 'claude-opus-5' }}
+            --model ${{ matrix.issue.fable && 'claude-fable-5' || 'claude-opus-5-5' }}
             ${{ matrix.issue.ultracode && '--effort ultracode' || '' }}
 
       - name: Upload execution log
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: claude-execution-log-issue-${{ matrix.issue.number }}-${{ github.run_id }}
           path: /home/runner/work/_temp/claude-execution-output.json

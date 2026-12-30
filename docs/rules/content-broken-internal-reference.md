@@ -47,6 +47,12 @@ target carrying an RFC 3986 URI scheme — not just `http(s):` and
 `mailto:`, but also application links like `app://` or `vscode://` —
 are treated as external and never reported.
 
+A target that starts with `${CLAUDE_SKILL_DIR}/` or `${CLAUDE_PLUGIN_ROOT}/`
+resolves from the directory of the skill or plugin that contains the file,
+the way Claude Code expands those variables. A project's `.claude/`
+directory is not a plugin, so `${CLAUDE_PLUGIN_ROOT}` there resolves
+literally and is reported.
+
 Suggested corrections preserve link labels, titles, queries and anchors. Destinations
 with spaces or parentheses are percent-encoded so the corrected link remains
 valid Markdown. Files edited after the finding was produced are left alone
@@ -90,14 +96,14 @@ template directories where placeholder links are expected.
 
 **References:**
 
-- [W3C: Link Checking](https://www.w3.org/QA/Tools/) — Broken links are a
+- [W3C: Link Checking](https://www.w3.org/developers/tools/) — Broken links are a
   recognized web quality defect; the same principle applies to interlinked
   instruction files
 - [Google style guide: Make headings into link
   targets](https://developers.google.com/style/headings-targets) — Keep old
   anchors when headings change so existing links keep working
 - [Anthropic: Effective Context
-  Engineering](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)
+  Engineering](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents)
   — Context that references missing information degrades agent performance
 
 

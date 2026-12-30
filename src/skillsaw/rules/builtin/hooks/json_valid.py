@@ -5,8 +5,8 @@ Every vocabulary below is Claude Code's: the event list (``Setup``,
 ``InstructionsLoaded``, ``PermissionDenied``, ``TeammateIdle`` and the rest),
 the handler types (``command``, ``http``, ``mcp_tool``, ``prompt``,
 ``agent``), and the per-handler fields (``url``, ``headers``,
-``allowedEnvVars``, ``asyncRewake``, ``model``). No other host reads that
-set — Codex runs only ``command`` and ``mcp_tool`` handlers on a shorter
+``allowedEnvVars``, ``asyncRewake``, ``onFailure``, ``model``). No other
+host reads that set — Codex runs only ``command`` and ``mcp_tool`` handlers on a shorter
 event list, Muse Code, Cursor and Grok Build have their own — so the rule
 iterates :class:`ClaudeHooksBlock` and leaves each of those to its own rule
 (``codex-hooks-valid``, ``muse-hooks-valid``, ``cursor-hooks-valid``,
@@ -18,45 +18,9 @@ from typing import List
 from skillsaw.rule import Rule, RuleViolation, Severity
 from skillsaw.context import RepositoryContext
 from skillsaw.diagnostics import safe_display
+from skillsaw.formats.claude import HOOK_EVENTS
 from skillsaw.utils import read_json_strict, read_text
 from skillsaw.rules.builtin.content_analysis import ClaudeHooksBlock
-
-# Valid hook event types
-_VALID_HOOK_EVENTS = {
-    "SessionStart",
-    "Setup",
-    "InstructionsLoaded",
-    "UserPromptSubmit",
-    "UserPromptExpansion",
-    "PreToolUse",
-    "PermissionRequest",
-    "PermissionDenied",
-    "PostToolUse",
-    "PostToolUseFailure",
-    "PostToolBatch",
-    "Notification",
-    "MessageDisplay",
-    "SubagentStart",
-    "SubagentStop",
-    "TaskCreated",
-    "TaskCompleted",
-    "Stop",
-    "StopFailure",
-    "TeammateIdle",
-    "ConfigChange",
-    "CwdChanged",
-    "DirectoryAdded",
-    "FileChanged",
-    "WorktreeCreate",
-    "WorktreeRemove",
-    "PreCompact",
-    "PostCompact",
-    "PreModelSwitch",
-    "PostModelSwitch",
-    "Elicitation",
-    "ElicitationResult",
-    "SessionEnd",
-}
 
 # Valid hook handler types
 _VALID_HOOK_TYPES = {"command", "http", "mcp_tool", "prompt", "agent"}
@@ -77,6 +41,7 @@ _TYPE_SPECIFIC_FIELDS = {
     "async": {"command"},
     "asyncRewake": {"command"},
     "shell": {"command"},
+    "onFailure": {"command", "http", "mcp_tool"},
     "url": {"http"},
     "headers": {"http"},
     "allowedEnvVars": {"http"},
@@ -102,12 +67,29 @@ _OPTIONAL_FIELD_TYPES = {
     "input": dict,
 }
 
+# Optional fields restricted to a fixed set of string values
+_OPTIONAL_FIELD_CHOICES = {
+    "onFailure": ("continue", "block"),
+}
+
 
 def _check_field_type(value, expected_type):
     """Check if value matches expected type, treating bool as distinct from int."""
     if expected_type is bool:
         return isinstance(value, bool)
     return isinstance(value, expected_type) and not isinstance(value, bool)
+
+
+# JSON type names for parsed values, for messages.
+_JSON_TYPE_NAMES = {
+    type(None): "null",
+    bool: "boolean",
+    int: "number",
+    float: "number",
+    str: "string",
+    list: "array",
+    dict: "object",
+}
 
 
 def _format_type_name(expected_type):
@@ -176,10 +158,26 @@ class ClaudeHooksValidRule(Rule):
                     )
                     continue
 
-            if "hooks" not in data:
+            modules = data.get("modules", [])
+            if (
+                not isinstance(modules, list)
+                or len(modules) > 1
+                or len(block.module_paths) != len(modules)
+            ):
                 violations.append(
-                    self.violation("hooks.json must contain a 'hooks' key", file_path=block.path)
+                    self.violation(
+                        "'modules' must be an array with at most one non-empty path",
+                        file_path=block.path,
+                    )
                 )
+            elif "hooks" not in data and not modules:
+                violations.append(
+                    self.violation(
+                        "hooks.json must contain a 'hooks' key or a hook module in 'modules'",
+                        file_path=block.path,
+                    )
+                )
+            if "hooks" not in data:
                 continue
 
             raw_hooks = data["hooks"]
@@ -190,10 +188,10 @@ class ClaudeHooksValidRule(Rule):
                 continue
 
             for event_type, hook_configs in raw_hooks.items():
-                if event_type not in _VALID_HOOK_EVENTS:
+                if event_type not in HOOK_EVENTS:
                     violations.append(
                         self.violation(
-                            f"Unknown event type '{event_type}'. Valid types: {', '.join(sorted(_VALID_HOOK_EVENTS))}",
+                            f"Unknown event type '{event_type}'. Valid types: {', '.join(sorted(HOOK_EVENTS))}",
                             file_path=block.path,
                         )
                     )
@@ -216,6 +214,20 @@ class ClaudeHooksValidRule(Rule):
                             )
                         )
                         continue
+
+                    if "matcher" in hook_config and not isinstance(hook_config["matcher"], str):
+                        # Claude Code drops the whole entry, so none of its
+                        # handlers run (`claude plugin validate`: "entry
+                        # ignored at runtime"). Omit `matcher` to match all.
+                        got = _JSON_TYPE_NAMES.get(type(hook_config["matcher"]), "value")
+                        violations.append(
+                            self.violation(
+                                f"Event '{event_type}[{idx}].matcher' must be a string, "
+                                f"got {got} — Claude Code ignores this entry and runs "
+                                "none of its hooks",
+                                file_path=block.path,
+                            )
+                        )
 
                     if "hooks" not in hook_config:
                         violations.append(
@@ -319,6 +331,30 @@ class ClaudeHooksValidRule(Rule):
                                         f"Event '{hook_path}' field '{field}' "
                                         f"must be a {type_name}",
                                         file_path=block.path,
+                                    )
+                                )
+
+                        for field, choices in _OPTIONAL_FIELD_CHOICES.items():
+                            # Claude Code ignores the field on other handler types.
+                            if field not in hook or hook_type not in _TYPE_SPECIFIC_FIELDS[field]:
+                                continue
+                            value = hook[field]
+                            if not isinstance(value, str) or value not in choices:
+                                # Claude Code 2.1.357 refuses the hook on a
+                                # command or http handler, but loads an
+                                # mcp_tool one and ignores the value.
+                                ignored = hook_type == "mcp_tool"
+                                violations.append(
+                                    self.violation(
+                                        f"Event '{hook_path}' field '{field}' has "
+                                        f"invalid value '{safe_display(value)}'. "
+                                        f"Valid values: {', '.join(choices)}",
+                                        file_path=block.path,
+                                        severity=(
+                                            self.scope_severity(Severity.WARNING)
+                                            if ignored
+                                            else None
+                                        ),
                                     )
                                 )
 

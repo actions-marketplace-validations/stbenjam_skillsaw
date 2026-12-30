@@ -17,7 +17,10 @@ from skillsaw.formats.agent_plugins import (
     supported_agent_plugin_schema_version,
 )
 from skillsaw.paths import (
+    Resolver,
     contained_resolve,
+    has_parent_traversal,
+    is_absolute_path,
     safe_exists,
     safe_is_dir,
     safe_is_file,
@@ -28,18 +31,20 @@ from skillsaw.utils import read_json
 
 OPENAI_EXTENSION = "com.openai"
 OPENAI_OVERLAY_FIELDS = ("apps", "hooks", "interface")
-# Codex 0.154.0's utils/plugins/src/plugin_namespace.rs recognizes 1.0.0
-# only. Skillsaw also bundles the 1.1.0 draft for other portable readers;
+# Codex 0.180.0's utils/plugins/src/plugin_namespace.rs recognizes 1.0.0
+# only. Skillsaw also bundles 1.1.0 for other portable readers;
 # that does not make it a schema this released host can load.
 CODEX_PORTABLE_SCHEMA_VERSIONS = ("1.0.0",)
 
 
-def portable_manifest(plugin_dir: Path) -> Optional[dict[str, Any]]:
+def portable_manifest(
+    plugin_dir: Path, *, resolve: Resolver = safe_resolve
+) -> Optional[dict[str, Any]]:
     """A supported, contained portable manifest, without claiming a host."""
-    root = safe_resolve(plugin_dir)
+    root = resolve(plugin_dir)
     if root is None:
         return None
-    path = contained_resolve(plugin_dir / "plugin.json", root)
+    path = contained_resolve(plugin_dir / "plugin.json", root, resolve)
     if path is None or not safe_is_file(path):
         return None
     data, error = read_json(path)
@@ -58,8 +63,8 @@ def openai_extension(data: dict[str, Any]) -> Optional[dict[str, Any]]:
     return value if isinstance(value, dict) else None
 
 
-def declares_openai_extension(plugin_dir: Path) -> bool:
-    data = portable_manifest(plugin_dir)
+def declares_openai_extension(plugin_dir: Path, *, resolve: Resolver = safe_resolve) -> bool:
+    data = portable_manifest(plugin_dir, resolve=resolve)
     return data is not None and openai_extension(data) is not None
 
 
@@ -100,17 +105,17 @@ class CodexManifestView:
     overlay_valid: bool = True
 
 
-def codex_manifest_view(plugin_dir: Path) -> CodexManifestView:
+def codex_manifest_view(plugin_dir: Path, *, resolve: Resolver = safe_resolve) -> CodexManifestView:
     compatibility_path = plugin_dir / ".codex-plugin" / "plugin.json"
-    portable = portable_manifest(plugin_dir)
+    portable = portable_manifest(plugin_dir, resolve=resolve)
     extension = openai_extension(portable) if portable is not None else None
     overlay_valid = True
     if extension is not None:
         path, overlay = plugin_dir / "plugin.json", extension
     else:
         path = compatibility_path
-        root = safe_resolve(plugin_dir)
-        contained = contained_resolve(path, root) if root is not None else None
+        root = resolve(plugin_dir)
+        contained = contained_resolve(path, root, resolve) if root is not None else None
         data, error = read_json(contained) if contained is not None else (None, None)
         overlay = data if not error and isinstance(data, dict) else {}
         marker = compatibility_path.parent
@@ -143,3 +148,37 @@ def codex_manifest_view(plugin_dir: Path) -> CodexManifestView:
     }
     data.update({key: overlay[key] for key in OPENAI_OVERLAY_FIELDS if key in overlay})
     return CodexManifestView(path, data, portable=True, overlay_valid=overlay_valid)
+
+
+def codex_skill_component_roots(
+    plugin_dir: Path, *, resolve: Resolver = safe_resolve
+) -> list[Path]:
+    """Effective skill search roots, without discovering any directories.
+
+    Codex 0.162.1's ``plugin_skill_roots`` uses declared legacy paths in
+    place of the default. Portable packages always use ``skills/``. Keep
+    missing declared roots: they do not restore the conventional fallback.
+    """
+    view = codex_manifest_view(plugin_dir, resolve=resolve)
+    declared = view.data.get("skills")
+    values = [declared] if isinstance(declared, str) else declared
+    if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+        values = []
+    paths = [
+        plugin_dir / value
+        for value in values
+        if value.startswith("./")
+        and value[2:]
+        and not is_absolute_path(value[2:])
+        and not has_parent_traversal(value)
+    ]
+    if view.portable or not paths:
+        paths = [plugin_dir / "skills"]
+    root = resolve(plugin_dir)
+    if root is None:
+        return []
+    return [
+        contained
+        for path in paths
+        if (contained := contained_resolve(path, root, resolve)) is not None
+    ]

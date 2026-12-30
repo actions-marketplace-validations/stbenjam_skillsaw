@@ -5,6 +5,8 @@ Tests for the lint tree data structure and tree builder.
 import json
 from pathlib import Path
 
+import pytest
+
 from skillsaw.blocks import (
     AgentBlock,
     BodyContent,
@@ -210,6 +212,14 @@ def test_print_tree_nested():
     assert "my-skill/ [skill]" in output
 
 
+@pytest.mark.parametrize("format", ["print_tree", "print_dot"])
+def test_root_anchored_child_keeps_its_label(format):
+    root = LintTarget(path=Path("/repo"))
+    root.children = [PluginNode(path=root.path)]
+    output = getattr(root, format)(root_path=root.path)
+    assert "repo/ [plugin]" in output
+
+
 # --- Tree builder integration ---
 
 
@@ -267,6 +277,7 @@ def test_tree_preserves_apm_primitive_types_and_order(temp_dir):
         ("prompts/review.md", "# Review\n"),
         ("chatmodes/planning.md", "# Planning\n"),
         ("context/project.md", "# Project\n"),
+        ("memory/payments.memory.md", "# Payments memory\n"),
         ("hooks/hooks.json", "{}\n"),
         ("settings.json", "{}\n"),
         ("settings.local.json", "{}\n"),
@@ -290,6 +301,7 @@ def test_tree_preserves_apm_primitive_types_and_order(temp_dir):
         (PromptBlock, "prompts/review.md"),
         (ChatmodeBlock, "chatmodes/planning.md"),
         (ContextFileBlock, "context/project.md"),
+        (ContextFileBlock, "memory/payments.memory.md"),
         (ClaudeHooksBlock, "hooks/hooks.json"),
         (SettingsBlock, "settings.json"),
         (SettingsBlock, "settings.local.json"),
@@ -1013,7 +1025,8 @@ def test_tree_rejects_coderabbit_symlink_outside_repo(tmp_path):
 def test_unresolvable_repository_root_surfaces_lint_error(temp_dir, monkeypatch):
     """A failed canonical-root lookup must not silently produce a partial tree."""
     context = RepositoryContext(temp_dir)
-    monkeypatch.setattr("skillsaw.lint_tree.safe_resolve", lambda path: None)
+    # The tree build resolves through the context's memo.
+    monkeypatch.setattr(context, "resolve_path", lambda path: None)
 
     linter = Linter(context, LinterConfig.default())
     first_errors = [v for v in linter.run() if v.rule_id == "repository-path-error"]

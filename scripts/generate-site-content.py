@@ -56,14 +56,21 @@ RULE_GROUPS = [
     (
         "Agent Plugins",
         "agent-plugins",
-        ["agent-plugin-json-valid", "agent-plugin-mcp-valid", "agent-plugin-required"],
+        [
+            "agent-plugin-hooks-valid",
+            "agent-plugin-json-valid",
+            "agent-plugin-mcp-valid",
+            "agent-plugin-required",
+        ],
         "Validates portable plugin packages against the "
         "[Agent Plugins v1 specification]"
         "(https://agent-plugins.org/specification). The manifest rule checks "
         "the required root `plugin.json`; the MCP rule checks optional root "
-        "`mcp.json`. Auto-enabled when a root or immediate `plugins/*` "
+        "`mcp.json`; the hooks rule checks optional 1.1.0 `hooks.json`. "
+        "Auto-enabled when a root or immediate `plugins/*` "
         "manifest declares a canonical Agent Plugins schema; use "
-        "`--type agent-plugin` to force validation.",
+        "`--type agent-plugin` to force validation. "
+        "`agent-plugin-required` is opt-in.",
     ),
     (
         "agentskills.io",
@@ -104,6 +111,7 @@ RULE_GROUPS = [
             "claude-command-sections",
             "claude-command-name-format",
             "claude-agent-frontmatter",
+            "claude-frontmatter-spelling",
             "claude-marketplace-json-valid",
             "claude-marketplace-registration",
             "claude-settings-dangerous",
@@ -175,18 +183,24 @@ RULE_GROUPS = [
     (
         "Copilot / VS Code",
         "copilot",
-        ["copilot-agent-valid"],
+        ["copilot-agent-valid", "copilot-hooks-valid"],
         "Validates target-aware YAML frontmatter in `.github/agents/**/*.md` "
         "and legacy `.github/chatmodes/**/*.chatmode.md`: shared fields, real "
         "booleans, tools and model collections, subagents, handoffs, cloud MCP "
         "servers, metadata, and preview hooks. Embedded MCP and hooks also reach "
-        "the shared security and policy rules. Enabled automatically wherever "
+        "the shared security and policy rules. Also validates the hook files in "
+        "`.github/hooks/*.json`. Enabled automatically wherever "
         "Copilot or VS Code repository content is detected.",
     ),
     (
         "Cursor",
         "cursor",
-        ["cursor-rules-valid", "cursor-hooks-valid", "cursor-plugin-json-valid", "cursor-marketplace-json-valid"],
+        [
+            "cursor-rules-valid",
+            "cursor-hooks-valid",
+            "cursor-plugin-json-valid",
+            "cursor-marketplace-json-valid",
+        ],
         "Validates native `.cursor-plugin` manifests, marketplaces and component "
         "paths. It also validates Cursor configuration under every `.cursor/` "
         "directory in the repository, the root one and any in a monorepo "
@@ -210,6 +224,22 @@ RULE_GROUPS = [
         "frontmatter is optional and extends the portable Agent Skills dialect. "
         "Windsurf `.windsurf/skills` use portable Agent Skills validation. Enabled "
         "automatically when Devin repository context is present.",
+    ),
+    (
+        "Ruler and Rulesync",
+        "generators",
+        ["ruler-config-valid", "rulesync-source-valid"],
+        "Opt-in checks for local Ruler configuration and common Rulesync source fields. "
+        "Generate explicitly, then validate emitted files with their consumer rules. "
+        "See the [generator workflow](../generators.md) for copy attribution and limits.",
+    ),
+    (
+        "Goose",
+        "goose",
+        ["goose-recipe-valid", "goose-subrecipe-references"],
+        "Opt-in checks for Goose recipe metadata, parameter and extension declarations, "
+        "and contained local subrecipe paths. Recipe instructions, prompts and activities "
+        "receive shared content checks; external extensions receive MCP security and policy checks.",
     ),
     (
         "Google Antigravity",
@@ -268,6 +298,39 @@ RULE_GROUPS = [
         "manifests or catalogs are detected.",
     ),
     (
+        "ZCode",
+        "zcode",
+        [
+            "zcode-agent-valid",
+            "zcode-config-valid",
+            "zcode-hooks-valid",
+            "zcode-marketplace-json-valid",
+            "zcode-plugin-json-valid",
+        ],
+        "Validates Z.ai ZCode project configuration and plugin packages "
+        "against ZCode's open-source loader. Project rules check subagent "
+        "frontmatter in `.zcode/agents/*.md` and the `hooks` and `mcp` "
+        "sections of `.zcode/config.json`, where a single misplaced hooks "
+        "key makes ZCode discard the whole file. Plugin rules check "
+        "`.zcode-plugin/plugin.json` manifests, the hooks a ZCode-only "
+        "plugin ships (ZCode runs seven events and `command`/`process` "
+        "handlers), and the root `marketplace.json` catalog of a ZCode "
+        "marketplace.\n\n"
+        "ZCode reads AGENTS.md for instructions, Agent Skills from "
+        "`.zcode/skills/` and `.agents/skills/`, and commands from "
+        "`.zcode/commands/`, all of which receive skillsaw's shared content "
+        "and security checks.\n\n"
+        "A plugin that ships both `.zcode-plugin/` and `.claude-plugin/` "
+        "manifests keeps its Claude Code results: Claude reads the shared "
+        "`hooks/hooks.json` and `.mcp.json` too.\n\n"
+        "The rules enable on three separate conditions. Project rules need a "
+        "`.zcode/` directory holding `skills/`, `commands/`, `agents/`, "
+        "`workflows/` or `config.json`. Plugin rules need a "
+        "`.zcode-plugin/plugin.json`. Marketplace rules also need a "
+        "repository-root `marketplace.json` and no "
+        "`.claude-plugin/marketplace.json`.",
+    ),
+    (
         "Hooks",
         "hooks",
         [
@@ -279,8 +342,9 @@ RULE_GROUPS = [
         "ships — a Claude plugin's `hooks/hooks.json` and `.claude/settings*.json`, "
         "Codex's `.codex/hooks.json`, the `[hooks]` tables of its `.codex/config.toml`, "
         "and plugin hooks, Muse Code's `.muse/hooks.json`, "
-        "Grok Build's `.grok/hooks/*.json` and its plugin hooks, Cursor's "
-        "`.cursor/hooks.json`, Google Antigravity's `hooks.json` in a customization "
+        "Grok Build's `.grok/hooks/*.json` and its plugin hooks, ZCode's "
+        "`.zcode/config.json` and plugin hooks, Cursor's "
+        "`.cursor/hooks.json`, Copilot's `.github/hooks/*.json`, Google Antigravity's `hooks.json` in a customization "
         "root or plugin, and skill, "
         "Claude-agent, and Copilot-agent frontmatter (`hooks:` key) — for supply-chain "
         "attack patterns (inspired by the "
@@ -332,6 +396,8 @@ RULE_GROUPS = [
         "codex",
         [
             "codex-hooks-valid",
+            "codex-mcp-headers",
+            "codex-project-instructions",
             "codex-openai-metadata",
             "codex-plugin-json-valid",
             "codex-plugin-structure",
@@ -344,14 +410,33 @@ RULE_GROUPS = [
         "the [Codex plugin specification]"
         "(https://developers.openai.com/plugins/build/plugins). The metadata "
         "rule auto-enables for Agent Skills; the plugin and marketplace rules "
-        "auto-enable only when their Codex manifests are present.",
+        "auto-enable only when their Codex manifests are present. Project "
+        "`.codex/config.toml` files also get a warning when an HTTP MCP server "
+        "uses the ignored `headers` field instead of Codex's `http_headers`. "
+        "The opt-in project instruction check explains selection and the cumulative "
+        "byte limit for a supplied root and working directory.",
     ),
     (
         "OpenClaw",
         "openclaw",
-        ["openclaw-metadata", "openclaw-manifest-valid", "openclaw-package-valid", "openclaw-resources"],
+        [
+            "openclaw-metadata",
+            "openclaw-manifest-valid",
+            "openclaw-package-valid",
+            "openclaw-resources",
+        ],
         "Native plugin manifests, package entrypoints, resource paths, and skill metadata. "
         "The metadata rule applies only when `metadata.openclaw` is present in SKILL.md.",
+    ),
+    (
+        "Kiro",
+        "kiro",
+        ["kiro-agent-valid", "kiro-mcp-valid", "kiro-references"],
+        "Opt-in checks for native Kiro JSON/Markdown agents, literal local references, "
+        "and workspace/agent MCP field types. Steering (including nested files an agent's "
+        "`resources` loads) and nested project "
+        "resources also receive shared content and MCP security checks. "
+        "See [Kiro support](../kiro.md) for CLI 2.x/V3 compatibility and runtime limits.",
     ),
     (
         "OpenCode",
@@ -377,10 +462,11 @@ RULE_GROUPS = [
     (
         "Pi",
         "pi",
-        ["pi-config-valid", "pi-skill-valid", "pi-resource-paths"],
+        ["pi-config-valid", "pi-skill-valid", "pi-resource-paths", "pi-mcp-valid", "pi-settings-schema"],
         "Discovers Pi packages and `.pi/` project resources, validates resource "
         "arrays and native skill metadata, and exposes prompts and flat skills "
-        "to content checks. Literal resource-path checks are opt-in. "
+        "to content checks. Literal resource-path and settings schema checks "
+        "are opt-in. "
         "Extensions are never executed and remote packages are not installed.",
     ),
     (
@@ -420,7 +506,6 @@ RULE_GROUPS = [
         "and paths that remain portable across machines. Lockfiles are discovered "
         "recursively for monorepos and the rule auto-enables when one is present.",
     ),
-
 ]
 
 CONTENT_RULE_IDS = [
@@ -536,6 +621,8 @@ def _extract_args(subparser):
 
         flag_str = ", ".join(f"`{f}`" for f in flags)
         help_text = act.help or ""
+        if getattr(act, "required", False) and "(required)" not in help_text.lower():
+            help_text = f"{help_text} (required)".strip()
         default = act.default
         if default in (None, False, [], _argparse.SUPPRESS):
             default_str = ""
@@ -886,11 +973,11 @@ def generate_research_page(research):
 
 
 # The hero sentence's rule count, anchored on the words that lead into it:
-# "…structural flaws, and content dead zones with N rules, then applies
-# deterministic autofixes." The whitespace before "zones" is captured rather
+# "…structural flaws, and unclear instructions with N rules, then applies
+# deterministic autofixes." The whitespace before "instructions" is captured rather
 # than matched literally because the sentence wraps across two source lines,
 # and rewriting the count must not reflow the paragraph.
-HERO_RULE_COUNT_RE = re.compile(r"(dead\s+zones with )\d+( rules\b)")
+HERO_RULE_COUNT_RE = re.compile(r"(unclear\s+instructions with )\d+( rules\b)")
 
 
 def inject_stats(index_path, rules_data):
@@ -933,6 +1020,7 @@ def inject_stats(index_path, rules_data):
 GUIDES = [
     ("Home", "index.md", "project homepage (HTML-heavy hero page)"),
     ("Getting Started", "getting-started.md", "install skillsaw and run your first lint"),
+    ("Upgrading to 0.21", "upgrading-0.21.md", "migration notes for skillsaw 0.21.0"),
     ("Autofixing", "autofixing.md", "how deterministic autofixes work and when they apply"),
     (
         "Porting to Agent Plugins",
@@ -946,7 +1034,20 @@ GUIDES = [
         "the .skillsaw.yaml file: rules, severities, exclusions, suppression",
     ),
     ("Repository Types", "repo-types.md", "how skillsaw detects what it is linting"),
+    ("Skills over MCP", "mcp-skills.md", "fetch and lint the skills an MCP server serves"),
+    (
+        "Ruler and Rulesync",
+        "generators.md",
+        "author rules, generate explicitly, then lint sources and consumer outputs",
+    ),
+    ("Kiro Support", "kiro.md", "native Kiro formats, version boundaries, and static checks"),
     ("CI Integration", "ci.md", "GitHub Actions, GitLab CI, and PR review comments"),
+    (
+        "Claude Code Validator",
+        "claude-validate.md",
+        "where skillsaw overlaps `claude plugin validate`, and the conformance check",
+    ),
+    ("Editor Diagnostics", "editor.md", "install and use the VS Code extension"),
     ("Pre-commit", "pre-commit.md", "run skillsaw as a pre-commit hook"),
     ("CLI Reference", "cli.md", "every command and flag"),
     ("Custom Rules", "custom-rules.md", "write project-local rules in Python"),
@@ -1377,6 +1478,12 @@ def main():
     # Inject stats into index
     inject_stats(docs_dir / "index.md", rules_data)
     print("  index.md (stats injected)")
+
+    # Keep the packaged extension README and the site/llms guides in sync.
+    (docs_dir / "editor.md").write_text(
+        GENERATED_HEADER + (ROOT / "editors/vscode/README.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
 
     # llms.txt endpoints — generated last: llms-full.txt reads the pages the
     # steps above just wrote to disk.

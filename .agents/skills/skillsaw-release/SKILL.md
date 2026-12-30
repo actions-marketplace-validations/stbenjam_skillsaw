@@ -21,12 +21,12 @@ Follow these steps to release a new version of the **skillsaw** linter.
 Before releasing, verify:
 
 1. Check you are on the `main` branch, it is clean (`git status`), and up to
-   date with `origin/main` (`git pull origin main`).
+   date with `origin/main` and tags (`git pull origin main && git fetch --tags`).
 2. Verify the current `main` commit has a successful **push** run of the
    `Tests` workflow. Do not accept the reduced PR test run: pull requests run
-   Python 3.9 plus the 3.14 coverage job, while a `main` push must have passed
-   Python 3.9, 3.10, 3.11, 3.12, 3.13, and 3.14. The workflow run must test the
-   exact `HEAD` being released:
+   Python 3.11 and 3.15 plus the 3.14 coverage job, while a `main` push must
+   have passed Python 3.11, 3.12, 3.13, 3.14, and 3.15. The workflow run must
+   test the exact `HEAD` being released:
 
    ```bash
    main_sha=$(git rev-parse HEAD)
@@ -37,10 +37,10 @@ Before releasing, verify:
      exit 1
    }
    gh run view "$run_id" --json jobs | jq -e '
-     [.jobs[] | select(.name | test("^test \\(3\\.(9|10|11|12|13|14)\\)$"))]
-     | length == 6 and all(.[]; .conclusion == "success")
+     [.jobs[] | select(.name | test("^test \\(3\\.(11|12|13|14|15)\\)$"))]
+     | length == 5 and all(.[]; .conclusion == "success")
    ' >/dev/null || {
-     echo "The full Python 3.9–3.14 main test matrix did not pass" >&2
+     echo "The full Python 3.11–3.15 main test matrix did not pass" >&2
      exit 1
    }
    ```
@@ -62,13 +62,17 @@ Run the bump script:
 bash scripts/bump-version.sh [version]
 ```
 
-Verify the script updated `pyproject.toml`, `src/skillsaw/__init__.py`, and
-the documented install pins. The action installs its checkout by default;
-its empty `version` input stays unchanged during a release. If you pass no
-version argument, the script increments the patch version automatically.
+Verify the script updated `pyproject.toml`, `src/skillsaw/__init__.py`,
+the documented install pins, and `since` on any rule IDs added since
+`v{old_version}` (comparing against `git show v{old_version}:.skillsaw.yaml.example`
+so existing IDs keep their original `since`, even if their files moved). The
+script exits non-zero if a new rule is missing `since` or carries an unexpected
+value. The action installs its checkout by default; its empty `version` input
+stays unchanged during a release. If you pass no version argument, the script
+increments the patch version automatically.
 
-Then regenerate generated files, refresh the human contributor list from
-GitHub, and check for pinned version references the script does NOT update:
+Regenerate the files, refresh the contributor list from GitHub and check
+for stale install pins.
 
 ```bash
 make update
@@ -81,9 +85,8 @@ bots and known automation accounts, and writes the generated README table. Run
 it before committing the version-bump PR so every release thanks the current
 community without a scheduled workflow holding repository write permissions.
 
-Update every stale pin by hand — currently `pip install skillsaw==X.Y.Z` in
-`README.md` and `docs/ci.md`, and the pre-commit `rev: vX.Y.Z` in `README.md`
-and `docs/pre-commit.md`. Never touch historical "Since vX.Y.Z" lines in `docs/rules/`.
+Check that the generated pages for the new rules show the release version.
+Correct stale install pins by hand. Keep historical versions in the rule docs.
 
 Also verify the documented plugin dependency floor: `grep -rn "skillsaw>=" docs/
 skills/ examples/`. The bump script rewrites `skillsaw>=` floors alongside the

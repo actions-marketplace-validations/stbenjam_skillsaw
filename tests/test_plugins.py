@@ -103,13 +103,6 @@ class ShadowsAdvisoryRule(AlwaysFiresRule):
         return "deprecated-rule"  # reserved for skillsaw's advisory notices
 
 
-@pytest.fixture(autouse=True)
-def _clear_dist_fallback_cache():
-    plugins_mod._dist_by_entry_point.cache_clear()
-    yield
-    plugins_mod._dist_by_entry_point.cache_clear()
-
-
 @pytest.fixture
 def fake_plugin(monkeypatch):
     """Install a fake plugin module and register entry points for it.
@@ -218,21 +211,6 @@ def test_module_scan_survives_raising_getattr(fake_plugin):
     (plugin,) = load_plugins()
     assert plugin.error is None
     assert plugin.rule_classes == [AlwaysFiresRule]
-
-
-def test_dist_fallback_when_entry_point_lacks_dist(fake_plugin, monkeypatch):
-    """Python 3.9 EntryPoints carry no dist; the distributions() scan recovers it."""
-    fake_plugin("fake_distless", module_attrs={"SKILLSAW_RULES": [AlwaysFiresRule]})
-
-    class FakeDist:
-        version = "9.9.9"
-        metadata = {"Name": "skillsaw-fake"}
-        entry_points = [EntryPoint("testplug", "fake_distless", plugins_mod.ENTRY_POINT_GROUP)]
-
-    monkeypatch.setattr(plugins_mod.metadata, "distributions", lambda: [FakeDist()])
-    (plugin,) = load_plugins()
-    assert plugin.distribution == "skillsaw-fake"
-    assert plugin.version == "9.9.9"
 
 
 def test_entry_point_targets_garbage(fake_plugin):
@@ -551,6 +529,18 @@ def test_config_entry_for_unloaded_plugin_rule_not_flagged(fake_plugin, repo):
     assert "invalid-config" not in {v.rule_id for v in violations}
 
 
+def test_removed_builtin_rule_noticed_with_plugins_skipped(fake_plugin, repo):
+    """Known builtin removals remain advisory when plugin loading is disabled."""
+    fake_plugin("fake_lenient", module_attrs={"SKILLSAW_RULES": [AlwaysFiresRule]})
+    config = LinterConfig.default()
+    config.rules["plugin-always-fires"] = {"severity": "error"}
+    config.rules["skill-frontmatter"] = {"enabled": True}
+    linter, violations = _lint(repo, config=config, no_plugins=True)
+    notices = [v.message for v in violations if v.rule_id == "unknown-rule"]
+    assert len(notices) == 1
+    assert "skill-frontmatter" in notices[0] and "removed in 0.21.0" in notices[0]
+
+
 # ---------------------------------------------------------------------------
 # Config parsing
 # ---------------------------------------------------------------------------
@@ -855,6 +845,45 @@ def test_tree_contributor_crash_surfaces_violation(fake_plugin, acme_repo):
     # The error is consumed: a second run must not duplicate it.
     second = [v for v in linter.run() if v.rule_id == "plugin-load-error"]
     assert second == []
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        [],
+        ["--format", "dot"],
+        ["--codex-instructions"],
+        ["--codex-instructions", "--format", "json"],
+    ],
+)
+def test_tree_contributor_crash_warns_in_every_inspection_mode(fake_plugin, tmp_path, flags):
+    import json
+
+    from tests.cli_runner import run_cli
+    from tests.test_integration import copy_fixture
+
+    repo = copy_fixture("codex-instructions", tmp_path)
+    config = repo / ".skillsaw.yaml"
+    config.write_text(config.read_text().replace("plugins: false", "plugins: true"))
+
+    def contribute(context, root):
+        raise RuntimeError("repository extension unavailable")
+
+    fake_plugin(
+        "fake_tree_inspection_crash",
+        module_attrs={"SKILLSAW_RULES": [], "SKILLSAW_TREE_CONTRIBUTORS": [contribute]},
+    )
+    result = run_cli(["tree", repo, *flags])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stderr.count("tree contributor failed") == 1
+    assert "RuntimeError: repository extension unavailable" in result.stderr
+    assert "Warning:" not in result.stdout
+    if "json" in flags:
+        report = json.loads(result.stdout)
+        assert report["complete"]
+        assert [entry["path"] for entry in report["selected"]] == ["AGENTS.md", "service/AGENTS.md"]
+    else:
+        assert "AGENTS.md" in result.stdout
 
 
 def test_tree_contributor_returning_non_node_surfaces_violation(fake_plugin, acme_repo):

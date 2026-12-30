@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from importlib import resources
 from types import MappingProxyType
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Iterator, Mapping, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,7 @@ class McpRegistrySchemaProfile:
     runtime_arguments_field: str = "runtimeArguments"
     package_arguments_field: str = "packageArguments"
     value_hint_field: str = "valueHint"
+    website_url_field: str = "websiteUrl"
 
 
 MCP_REGISTRY_SCHEMA_PROFILES: Mapping[str, McpRegistrySchemaProfile] = MappingProxyType(
@@ -35,6 +36,7 @@ MCP_REGISTRY_SCHEMA_PROFILES: Mapping[str, McpRegistrySchemaProfile] = MappingPr
             runtime_arguments_field="runtime_arguments",
             package_arguments_field="package_arguments",
             value_hint_field="value_hint",
+            website_url_field="website_url",
         ),
         "2025-09-16": McpRegistrySchemaProfile(
             package="skillsaw.schemas.mcp_registry.v2025_09_16",
@@ -82,6 +84,23 @@ def mcp_registry_schema_version(value: object) -> Optional[str]:
         return None
     match = _SCHEMA_ID_RE.fullmatch(value)
     return match.group(1) if match is not None else None
+
+
+def declared_npm_coordinates(data: object) -> Iterator[Tuple[str, str]]:
+    """Yield each npm ``(identifier, version)`` a server.json package entry declares."""
+    if not isinstance(data, dict):
+        return
+    version_key = mcp_registry_schema_version(data.get("$schema")) or MCP_REGISTRY_SCHEMA_VERSION
+    profile = MCP_REGISTRY_SCHEMA_PROFILES.get(version_key)
+    if profile is None:
+        return
+    packages = data.get("packages")
+    for package in packages if isinstance(packages, list) else ():
+        if isinstance(package, dict) and package.get(profile.registry_type_field) == "npm":
+            identifier = package.get("identifier")
+            version = package.get("version")
+            if isinstance(identifier, str) and isinstance(version, str):
+                yield identifier, version
 
 
 def is_mcp_registry_server(data: object) -> bool:

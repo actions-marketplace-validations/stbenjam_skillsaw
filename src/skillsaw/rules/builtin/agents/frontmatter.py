@@ -2,7 +2,6 @@
 Rule for validating agent file frontmatter
 """
 
-import re
 from collections import defaultdict
 from pathlib import Path
 from typing import List
@@ -14,7 +13,7 @@ from skillsaw.rules.builtin.utils import insert_frontmatter_fields, read_text
 
 
 class AgentFrontmatterRule(Rule):
-    """Check that agent .md files have valid frontmatter"""
+    """Validate agent frontmatter with plugin filename fallback."""
 
     default_enabled = True
 
@@ -30,15 +29,23 @@ class AgentFrontmatterRule(Rule):
 
     @property
     def description(self) -> str:
-        return "Agent files must have valid frontmatter with name and description"
+        return "Agent files need valid frontmatter and description; project agents also need name"
 
     def default_severity(self) -> Severity:
         return Severity.ERROR
 
     def check(self, context: RepositoryContext) -> List[RuleViolation]:
         violations = []
-
         for block in self.scoped_find(context, AgentBlock):
+            # The project .claude directory also has a plugin owner. An
+            # explicit plugin declaration permits fallback even at that path.
+            owner = block.plugin_owner
+            plugin_agent = owner is not None and not context.is_project_claude_dir(owner)
+            # Claude Code skips a project agent with unparseable frontmatter
+            # or no description, but loads a plugin agent under its filename
+            # either way, so there the finding is about routing, not loading.
+            severity = self.scope_severity(Severity.WARNING) if plugin_agent else None
+
             if block.frontmatter_error:
                 # fix() only adds missing frontmatter/fields — malformed YAML
                 # needs a human.
@@ -47,6 +54,7 @@ class AgentFrontmatterRule(Rule):
                         block.frontmatter_error,
                         file_path=block.path,
                         line=block.frontmatter_error_line,
+                        severity=severity,
                         block=block,
                         fixable=False,
                     )
@@ -55,11 +63,13 @@ class AgentFrontmatterRule(Rule):
 
             if not block.has_frontmatter:
                 violations.append(
-                    self.violation("Missing frontmatter", file_path=block.path, block=block)
+                    self.violation(
+                        "Missing frontmatter", file_path=block.path, severity=severity, block=block
+                    )
                 )
                 continue
 
-            if not block.field("name"):
+            if not plugin_agent and not block.field("name"):
                 violations.append(
                     self.violation(
                         "Missing 'name' in frontmatter", file_path=block.path, block=block
@@ -69,7 +79,10 @@ class AgentFrontmatterRule(Rule):
             if not block.field("description"):
                 violations.append(
                     self.violation(
-                        "Missing 'description' in frontmatter", file_path=block.path, block=block
+                        "Missing 'description' in frontmatter",
+                        file_path=block.path,
+                        severity=severity,
+                        block=block,
                     )
                 )
 

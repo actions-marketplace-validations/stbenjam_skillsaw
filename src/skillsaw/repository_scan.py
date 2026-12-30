@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import List, Optional, Set, TYPE_CHECKING, Tuple
 
 from .discovery import claude as claude_discovery
 from .discovery import detect as detect_discovery
+from .discovery.codex_instructions import project_configs, project_directories, select_instructions
+from .discovery.excludes import is_root_or_ancestor_excluded
+from .formats.codex_instructions import candidate_filenames
 from .formats.openclaw import MANIFEST
 from .repository_types import RepositoryType, TOOL_REPO_TYPES
 from .utils import read_json
-from .paths import contained_resolve, safe_resolve
+from .paths import contained_resolve, safe_exists, safe_is_symlink, safe_resolve
 
 if TYPE_CHECKING:
     from .discovery.detect import RepositoryScan
+    from .formats.codex_instructions import CodexInstructionOptions
     from .repository_provenance import PluginProvenance
 
 
@@ -39,10 +44,16 @@ class RepositoryScanMixin:
         _pi_packages_cache: Optional[Tuple[Tuple[str, ...], List[Path], Set[Path]]]
         plugins: List[Path]
         codex_plugins: List[Path]
+        codex_instructions: Optional[CodexInstructionOptions]
+        lint_external_content: bool
+
+        def is_externally_sourced(self, path: Path) -> bool: ...
 
         def openclaw_plugin_roots(self) -> List[Path]: ...
 
         def grok_plugin_roots(self) -> List[Path]: ...
+
+        def zcode_plugin_roots(self) -> List[Path]: ...
 
         antigravity_plugins: List[Path]
 
@@ -55,6 +66,8 @@ class RepositoryScanMixin:
         def agent_plugin_roots(self) -> List[Path]: ...
 
         def provenance(self, plugin_dir: Path) -> PluginProvenance: ...
+
+        def resolve_path(self, path: Path) -> Optional[Path]: ...
 
         def in_apm_compiled_dir(self, path: Path) -> bool: ...
 
@@ -213,19 +226,144 @@ class RepositoryScanMixin:
         Values rather than members: discovery stays state-free and imports
         nothing from ``context``, which owns the enum.
         """
-        return detect_discovery.tool_types(
+        instruction_files = self.instruction_files
+        if not self.lint_external_content:
+            # Ordinary overrides obey the same retained scope as explicit
+            # Codex projections; other hosts keep their existing detection.
+            instruction_files = [
+                path
+                for path in instruction_files
+                if path.name != "AGENTS.override.md" or not self.is_externally_sourced(path)
+            ]
+        values = detect_discovery.tool_types(
             self.root_path,
-            self.instruction_files,
+            instruction_files,
             self.is_path_excluded,
             self._repository_scan().tool_dirs,
             self._repository_scan().legacy_editor_files,
             self._repository_scan().skills_lock_files,
+            (p.generator for p in self.generator_projects()),
+            resolve=self.resolve_path,
         )
+        if self.codex_instructions is not None:
+            try:
+                directories = project_directories(
+                    self.root_path, self.codex_instructions.cwd, resolve=self.resolve_path
+                )
+            except (ValueError, OSError):
+                return values
+            names, _ = candidate_filenames(
+                self.codex_instructions.project_doc_fallback_filenames or ()
+            )
+            # Explicit cwd projections can reach directories the normal walk prunes.
+            candidates = project_configs(
+                directories, resolve=self.resolve_path, is_excluded=self.is_path_excluded
+            ) + select_instructions(
+                directories, names, resolve=self.resolve_path, is_excluded=self.is_path_excluded
+            )
+            for candidate in candidates:
+                if candidate.issue is None and (
+                    self.lint_external_content or not self.is_externally_sourced(candidate.path)
+                ):
+                    values.add(
+                        "agents-md" if candidate.path.name == "AGENTS.md" else "codex-project"
+                    )
+        return values
 
     #: Alias for the one definition in discovery. Two copies of "which
     #: directories does a walk prune" are how a checkout starts being walked
     #: differently by two callers that both believe they agree.
     _WALK_SKIP_DIRS = detect_discovery.WALK_SKIP_DIRS
+
+    def _load_mcp_snapshot(self) -> None:
+        if not hasattr(self, "_mcp_snapshot_files"):
+            from .formats.mcp_skills import snapshot_contents
+
+            self._mcp_snapshot_dirs, self._mcp_snapshot_files = snapshot_contents(self.root_path)
+            self._mcp_snapshot_skill_resolved = frozenset(
+                r for p in self._mcp_snapshot_dirs if (r := safe_resolve(p)) is not None
+            )
+
+    def _load_mcp_snapshot_protected_files(self) -> None:
+        if hasattr(self, "_mcp_snapshot_protected_resolved"):
+            return
+        from .formats.mcp_skills import SNAPSHOT_FILENAME, snapshot_contents
+
+        self._load_mcp_snapshot()
+        protected_resolved: Set[Path] = set()
+        protected_lexical: Set[Path] = set()
+        seen_roots: Set[Path] = set()
+
+        def add_snapshot_files(snap_root: Path, files: Set[str] | frozenset[str]) -> None:
+            resolved_snap = safe_resolve(snap_root)
+            if resolved_snap is None:
+                return
+            for rel in files:
+                lexical = Path(os.path.normpath(str(resolved_snap / rel)))
+                if lexical.is_relative_to(resolved_snap):
+                    protected_lexical.add(lexical)
+                resolved = contained_resolve(resolved_snap / rel, resolved_snap)
+                if resolved is not None:
+                    protected_resolved.add(resolved)
+
+        resolved_root = safe_resolve(self.root_path)
+        if resolved_root is not None:
+            seen_roots.add(resolved_root)
+            add_snapshot_files(resolved_root, self._mcp_snapshot_files)
+
+        candidate_roots: List[Path] = []
+        # Ancestor snapshots cover linting a subdirectory of a pulled snapshot.
+        for directory in self.root_path.parents:
+            marker = directory / SNAPSHOT_FILENAME
+            if safe_exists(marker) and not safe_is_symlink(marker):
+                candidate_roots.append(directory)
+            if safe_exists(directory / ".git"):
+                break
+        # Contained snapshots cover linting a repository with a committed pull.
+        for snap_file in self._repository_scan().mcp_snapshot_files:
+            if resolved_root is not None and contained_resolve(snap_file, resolved_root) is None:
+                continue
+            candidate_roots.append(snap_file.parent)
+
+        for snap_root in candidate_roots:
+            resolved_snap = safe_resolve(snap_root)
+            if resolved_snap is None or resolved_snap in seen_roots:
+                continue
+            seen_roots.add(resolved_snap)
+            _, files = snapshot_contents(resolved_snap)
+            add_snapshot_files(resolved_snap, files)
+
+        self._mcp_snapshot_protected_resolved = frozenset(protected_resolved)
+        self._mcp_snapshot_protected_lexical = frozenset(protected_lexical)
+
+    def mcp_snapshot_skills(self) -> List[Path]:
+        """Cached skill directories declared by a root ``mcp-skills-snapshot.json``."""
+        self._load_mcp_snapshot()
+        return list(self._mcp_snapshot_dirs)
+
+    def is_mcp_snapshot_file(self, path: Path) -> bool:
+        """Whether a server supplied this file, even in a partial or nested snapshot."""
+        self._load_mcp_snapshot_protected_files()
+        if not self._mcp_snapshot_protected_resolved and not self._mcp_snapshot_protected_lexical:
+            return False
+        resolved = self.resolve_path(path)
+        if resolved is not None and resolved in self._mcp_snapshot_protected_resolved:
+            return True
+        # Also match the lexical path (resolved parent + filename) so an
+        # inventoried snapshot entry replaced with a symlink cannot re-enable
+        # inline security suppressions.
+        resolved_parent = self.resolve_path(path.parent)
+        if resolved_parent is not None:
+            lexical = Path(os.path.normpath(str(resolved_parent / path.name)))
+            if lexical in self._mcp_snapshot_protected_lexical:
+                return True
+        return False
+
+    def is_mcp_snapshot_skill(self, path: Path) -> bool:
+        """Whether *path* is an Agent Skill declared by a root MCP snapshot."""
+        self._load_mcp_snapshot()
+        resolved = safe_resolve(path)
+        return resolved is not None and resolved in self._mcp_snapshot_skill_resolved
 
     def _discover_skills(self) -> List[Path]:
         """Discover Agent Skills through the state-free Claude discovery seam."""
@@ -235,7 +373,7 @@ class RepositoryScanMixin:
             plugin
             for plugin in self.agent_plugin_roots()
             if (provenance := self.provenance(plugin)).claude
-            or (provenance.codex and portable_manifest(plugin) is None)
+            or (provenance.codex and portable_manifest(plugin, resolve=self.resolve_path) is None)
         ]
         skills = claude_discovery.discover_skills(
             self.root_path,
@@ -249,10 +387,15 @@ class RepositoryScanMixin:
                 if self.provenance(plugin).claude
                 or not (self.provenance(plugin).agent_plugin or self.provenance(plugin).openclaw)
             ],
-            codex_plugins=[p for p in self.codex_plugins if portable_manifest(p) is None],
+            codex_plugins=[
+                p
+                for p in self.codex_plugins
+                if portable_manifest(p, resolve=self.resolve_path) is None
+            ],
             # Config and catalog declarations retain custom skill paths
             # under unrelated --type overrides, just like their tree nodes.
             grok_plugins=self.grok_plugin_roots(),
+            zcode_plugins=self.zcode_plugin_roots(),
             openclaw_plugins=[
                 p for p in self.openclaw_plugin_roots() if not self.is_path_excluded(p / MANIFEST)
             ],
@@ -292,7 +435,25 @@ class RepositoryScanMixin:
             is_excluded=self.is_path_excluded,
         )
 
-        return self._filter_pi_skills(self._filter_cursor_skills(skills))
+        skills = self._filter_pi_skills(self._filter_cursor_skills(skills))
+
+        # Merge MCP snapshot skills after dialect filters so server-controlled
+        # paths like ``.pi/skills/...`` retain their portable Agent Skills role,
+        # while still honoring configured exclusions on persisted snapshots.
+        snapshot_skills = self.mcp_snapshot_skills()
+        if snapshot_skills:
+            seen_resolved = {r for p in skills if (r := safe_resolve(p)) is not None}
+            for skill_dir in snapshot_skills:
+                if is_root_or_ancestor_excluded(
+                    skill_dir, self.root_path, self.is_path_excluded
+                ) or self.is_path_excluded(skill_dir / "SKILL.md"):
+                    continue
+                resolved = safe_resolve(skill_dir)
+                if resolved is not None and resolved not in seen_resolved:
+                    seen_resolved.add(resolved)
+                    skills.append(skill_dir)
+
+        return skills
 
     def _filter_pi_skills(self, skills: List[Path]) -> List[Path]:
         """Assign native roles while retaining portable candidates for exclusions."""
@@ -338,6 +499,8 @@ class RepositoryScanMixin:
             )
 
         def owned_by_pi(path: Path) -> bool:
+            if self.is_mcp_snapshot_skill(path):
+                return False
             declared = path / "SKILL.md" in native_skills
             if not declared:
                 return False

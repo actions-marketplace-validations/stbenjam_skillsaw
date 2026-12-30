@@ -70,9 +70,9 @@ plugins:
         rules/content/index.md: rules/content-intelligence.md
         rules/content/weak-language.md: rules/content-weak-language.md
         rules/content/tautological.md: rules/content-tautological.md
-        rules/content/critical-position.md: configuration.md
-        rules/content-critical-position.md: configuration.md
-        rules/content-actionability-score.md: configuration.md
+        rules/content/critical-position.md: upgrading-0.21.md
+        rules/content-critical-position.md: upgrading-0.21.md
+        rules/content-actionability-score.md: upgrading-0.21.md
         rules/skill-frontmatter.md: rules/agentskill-valid.md
         rules/deprecated.md: configuration.md
         rules/content/redundant-with-tooling.md: rules/content-redundant-with-tooling.md
@@ -81,7 +81,7 @@ plugins:
         rules/content/section-length.md: rules/content-section-length.md
         rules/content/contradiction.md: rules/content-contradiction.md
         rules/content/hook-candidate.md: rules/content-hook-candidate.md
-        rules/content/actionability-score.md: configuration.md
+        rules/content/actionability-score.md: upgrading-0.21.md
         rules/content/cognitive-chunks.md: rules/content-cognitive-chunks.md
         rules/content/embedded-secrets.md: rules/content-embedded-secrets.md
         rules/content/banned-references.md: rules/content-banned-references.md
@@ -118,12 +118,18 @@ nav:
   - Home: index.md
   - Getting Started: getting-started.md
   - Guides:
+    - Upgrading to 0.21: upgrading-0.21.md
     - Autofixing: autofixing.md
     - Porting to Agent Plugins: porting.md
     - Baseline: baseline.md
     - Configuration: configuration.md
     - Repository Types: repo-types.md
+    - Skills over MCP: mcp-skills.md
+    - Ruler and Rulesync: generators.md
+    - Kiro Support: kiro.md
     - CI Integration: ci.md
+    - Claude Code Validator: claude-validate.md
+    - Editor Diagnostics: editor.md
     - Pre-commit: pre-commit.md
     - CLI Reference: cli.md
     - Custom Rules: custom-rules.md
@@ -144,6 +150,7 @@ nav:
     - Cursor: rules/cursor.md
     - Devin: rules/devin.md
     - Google Antigravity: rules/antigravity.md
+    - Goose: rules/goose.md
     - Grok Build: rules/grok.md
     - Hooks: rules/hooks.md
     - Instruction Files: rules/instruction-files.md
@@ -152,9 +159,12 @@ nav:
     - OpenAI Codex: rules/codex.md
     - OpenClaw: rules/openclaw.md
     - OpenCode: rules/opencode.md
+    - Kiro: rules/kiro.md
     - Pi: rules/pi.md
     - Promptfoo: rules/promptfoo.md
+    - Ruler and Rulesync: rules/generators.md
     - Security: rules/security.md
     - Vercel: rules/vercel.md
+    - ZCode: rules/zcode.md
   - Changelog: changelog.md
   - Research: research.md

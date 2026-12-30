@@ -54,6 +54,11 @@ def _run_explain(args):
                 break
 
     if rule_class is None:
+        from ..linter import REMOVED_RULES, removed_rule_note
+
+        if args.rule_id in REMOVED_RULES:
+            print(f"Error: {removed_rule_note(args.rule_id)}.", file=sys.stderr)
+            sys.exit(1)
         print(f"Error: Unknown rule '{args.rule_id}'", file=sys.stderr)
         import difflib
 
@@ -132,6 +137,8 @@ def _run_explain(args):
         exclude_patterns=config.exclude_patterns,
         content_paths=config.content_paths,
         lint_external_content=config.lint_external_content,
+        rulesync_generated=config.rulesync_generated,
+        codex_instructions=config.codex_instructions,
     )
     config_label = str(config_path) if config_path else "builtin defaults"
 
